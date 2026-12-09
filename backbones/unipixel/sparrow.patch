@@ -1,0 +1,3773 @@
+diff --git a/.gitignore b/.gitignore
+index d86b3f8..c117204 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -12,3 +12,8 @@ __pycache__
+ /work_dirs*
+ .DS_Store
+ ._*
++
++# SPARROW scratch outputs
++/working
++tmp_captions.json
++tmp_references.json
+diff --git a/sam2/modeling/sam2_base.py b/sam2/modeling/sam2_base.py
+index aadb429..3b82043 100644
+--- a/sam2/modeling/sam2_base.py
++++ b/sam2/modeling/sam2_base.py
+@@ -250,6 +250,24 @@ class SAM2Base(torch.nn.Module):
+         else:
+             self.obj_ptr_tpos_proj = torch.nn.Identity()
+ 
++    @staticmethod
++    def _box_agreement(masks, point_inputs):
++        """IoU between the tight box of every candidate mask (B x M x H x W logits, in input image coordinates) and the
++        box prompt given as the first two points (labels 2/3), zero for objects without a box prompt."""
++        coords, labels = point_inputs["point_coords"].float(), point_inputs["point_labels"]
++        is_box = (labels[:, 0] == 2) & (labels[:, 1] == 3)
++        box = coords[:, :2].reshape(-1, 1, 4)
++        fg = masks > 0
++        h, w = fg.shape[-2:]
++        rows, cols = fg.any(dim=-1), fg.any(dim=-2)
++        ys, xs = torch.arange(h, device=masks.device), torch.arange(w, device=masks.device)
++        mask_box = torch.stack((torch.where(cols, xs, w).amin(-1), torch.where(rows, ys, h).amin(-1),
++                                torch.where(cols, xs + 1, 0).amax(-1), torch.where(rows, ys + 1, 0).amax(-1)), -1).float()
++        lt, rb = torch.maximum(mask_box[..., :2], box[..., :2]), torch.minimum(mask_box[..., 2:], box[..., 2:])
++        inter = (rb - lt).clamp(min=0).prod(-1)
++        area = lambda b: (b[..., 2:] - b[..., :2]).clamp(min=0).prod(-1)
++        return inter / (area(mask_box) + area(box) - inter).clamp(min=1) * is_box[:, None]
++
+     def _forward_sam_heads(
+         self,
+         backbone_features,
+@@ -379,7 +397,11 @@ class SAM2Base(torch.nn.Module):
+         sam_output_token = sam_output_tokens[:, 0]
+         if multimask_output:
+             # take the best mask prediction (with the highest IoU estimation)
+-            best_iou_inds = torch.argmax(ious, dim=-1)
++            scores = ious
++            if getattr(self, "box_select", False) and point_inputs is not None:
++                # SPARROW: with a box prompt, also prefer the candidate whose extent agrees with the box
++                scores = ious.float() + self._box_agreement(high_res_multimasks, point_inputs)
++            best_iou_inds = torch.argmax(scores, dim=-1)
+             batch_inds = torch.arange(B, device=device)
+             low_res_masks = low_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
+             high_res_masks = high_res_multimasks[batch_inds, best_iou_inds].unsqueeze(1)
+@@ -860,6 +882,10 @@ class SAM2Base(torch.nn.Module):
+     def _use_multimask(self, is_init_cond_frame, point_inputs):
+         """Whether to use multimask output in the SAM head."""
+         num_pts = 0 if point_inputs is None else point_inputs["point_labels"].size(1)
++        if getattr(self, "box_multimask", False) and point_inputs is not None:
++            # SPARROW: ignore box corners (labels 2/3), keeping the multimask tokens used with hidden-state prompts
++            labels = point_inputs["point_labels"]
++            num_pts = int(((labels == 0) | (labels == 1)).sum(dim=1).max())
+         multimask_output = (
+             self.multimask_output_in_sam and (is_init_cond_frame or self.multimask_output_for_tracking)
+             and (self.multimask_min_pt_num <= num_pts <= self.multimask_max_pt_num))
+diff --git a/sam2/sam2_train.py b/sam2/sam2_train.py
+index c4a328b..c6907e8 100644
+--- a/sam2/sam2_train.py
++++ b/sam2/sam2_train.py
+@@ -143,7 +143,7 @@ class SAM2Train(SAM2Base):
+             for p in self.image_encoder.parameters():
+                 p.requires_grad = False
+ 
+-    def forward(self, input: BatchedVideoDatapoint, hidden):
++    def forward(self, input: BatchedVideoDatapoint, hidden, point_inputs=None):
+         if self.training or not self.forward_backbone_per_frame_for_eval:
+             # precompute image features on all frames before tracking
+             backbone_out = self.forward_image(input.flat_img_batch)
+@@ -151,7 +151,7 @@ class SAM2Train(SAM2Base):
+             # defer image feature computation on a frame until it's being tracked
+             backbone_out = {"backbone_fpn": None, "vision_pos_enc": None}
+         # NOTE: backbone_out = self.prepare_prompt_inputs(backbone_out, input)
+-        previous_stages_out = self.forward_tracking(backbone_out, input, hidden)
++        previous_stages_out = self.forward_tracking(backbone_out, input, hidden, point_inputs=point_inputs)
+ 
+         return previous_stages_out
+ 
+@@ -290,7 +290,7 @@ class SAM2Train(SAM2Base):
+ 
+         return backbone_out
+ 
+-    def forward_tracking(self, backbone_out, input: BatchedVideoDatapoint, hidden, return_dict=False):
++    def forward_tracking(self, backbone_out, input: BatchedVideoDatapoint, hidden, return_dict=False, point_inputs=None):
+         """Forward video tracking on each frame (and sample correction clicks)."""
+         img_feats_already_computed = backbone_out["backbone_fpn"] is not None
+         if img_feats_already_computed:
+@@ -320,7 +320,8 @@ class SAM2Train(SAM2Base):
+         frames_not_in_init_cond = [t for t in range(num_frames) if t not in init_cond_frames]
+         processing_order = init_cond_frames + frames_not_in_init_cond
+         # =======================================================================================
+-        backbone_out["point_inputs_per_frame"] = {}
++        # SPARROW: optional box prompts (as corner points) on the first frame, decoded jointly with the hidden states
++        backbone_out["point_inputs_per_frame"] = {} if point_inputs is None else {0: point_inputs}
+         backbone_out["mask_inputs_per_frame"] = {}
+         # backbone_out["hidden_inputs_per_frame"] = {stage_id: hidden for stage_id in processing_order}
+         backbone_out["hidden_inputs_per_frame"] = {0: hidden}
+diff --git a/sam2/sam2_video_predictor.py b/sam2/sam2_video_predictor.py
+index bd15a72..dc9be1a 100644
+--- a/sam2/sam2_video_predictor.py
++++ b/sam2/sam2_video_predictor.py
+@@ -165,8 +165,20 @@ class SAM2VideoPredictor(SAM2Base):
+         frame_idx,
+         obj_id,
+         hidden,
++        box=None,
+     ):
+         obj_idx = self._obj_id_to_idx(inference_state, obj_id)
++        # SPARROW dual prompt: an optional box (xyxy in video pixels) is encoded as its two corner points
++        # with labels 2/3 (as in add_new_points_or_box) and decoded jointly with the hidden states
++        point_inputs = None
++        if box is not None:
++            box = torch.as_tensor(box, dtype=torch.float32, device="cpu").reshape(1, 2, 2)
++            video_wh = torch.tensor([inference_state["video_width"], inference_state["video_height"]])
++            point_inputs = {
++                "point_coords": (box / video_wh * self.image_size).to(inference_state["device"]),
++                "point_labels": torch.tensor([[2, 3]], dtype=torch.int32, device=inference_state["device"]),
++            }
++            inference_state["point_inputs_per_obj"][obj_idx][frame_idx] = point_inputs
+         # If this frame hasn't been tracked before, we treat it as an initial conditioning
+         # frame, meaning that the inputs points are to generate segments on this frame without
+         # using any memory from other frames, like in SAM. Otherwise (if it has been tracked),
+@@ -207,7 +219,7 @@ class SAM2VideoPredictor(SAM2Base):
+             frame_idx=frame_idx,
+             batch_size=1,  # run on the slice of a single object
+             is_init_cond_frame=is_init_cond_frame,
+-            point_inputs=None,
++            point_inputs=point_inputs,
+             mask_inputs=None,
+             hidden_inputs=hidden,
+             reverse=reverse,
+diff --git a/scripts/sparrow_3b.sh b/scripts/sparrow_3b.sh
+new file mode 100644
+index 0000000..70724a9
+--- /dev/null
++++ b/scripts/sparrow_3b.sh
+@@ -0,0 +1,129 @@
++#!/bin/bash
++# SPARROW on UniPixel-3B (single GPU). Usage: bash scripts/sparrow_3b.sh <stage1|stage2|box_align|eval|eval_all> [output_dir]
++#   stage2:      train W_b + filtration head on a frozen model (paper Stage 2, box prompts)
++#   box_align:   SAM2 decoder re-aligned to box prompts (<seg>-only / joint / box-only) on top of a stage2 checkpoint
++#   stage1:      TSF injection with LoRA + merger + seg_head (paper Stage 1), then rerun stage2 on top of it
++#   eval:        Ref-DAVIS17 (val) with model-selected box prompts
++#   eval_all:    all benchmarks (RVOS, VidSTG, GCG) for one checkpoint, see <ckpt>/results
++# Intermediate checkpoints of UniPixel store the full model (7.6 GB), so only the final trainable weights are saved.
++
++set -e
++
++export PYTHONPATH="./:$PYTHONPATH"
++
++stage=$1
++base=${BASE:-model_zoo/UniPixel-3B}
++
++common="--base_model qwen2_5_vl --conv_type chatml --sam2_config configs/sam2.1_hiera_b+ --sam2_image_size 768
++        --sam2_hidden_tokens 2 --sam2_batch_mode False --sam2_apply_postprocessing False --sam2_inference_mode False
++        --sam2_enable_decoder True
++        --max_video_frames 500 --max_video_len 300 --max_num_words 200 --max_num_tokens 40960
++        --per_device_train_batch_size 1 --weight_decay 0. --warmup_ratio 0.03 --lr_scheduler_type cosine
++        --save_strategy no --save_full_model False --logging_steps 10 --dataloader_num_workers 4
++        --tf32 True --bf16 True --report_to none"
++
++if [ "$stage" = "stage2" ]; then
++    out=${2:-work_dirs/sparrow_3b_stage2}
++    python unipixel/train/train.py $common \
++        --model_name_or_path $base \
++        --ddetr_model_path model_zoo/ddetr_sam2 \
++        --sparrow_stage filter \
++        --sparrow_box True \
++        --box_multimask True \
++        --tuning_modules box \
++        --lora_enable False \
++        --datasets mevis,ref_youtube_vos,ref_davis17:4,revos,mevis_gcg,vidstg_gcg \
++        --sample_frames 16 \
++        --sample_type uniform \
++        --max_conv_turns 1 \
++        --max_steps 1250 \
++        --gradient_accumulation_steps 8 \
++        --learning_rate 2e-4 \
++        --gradient_checkpointing False \
++        --output_dir $out "${@:3}"
++elif [ "$stage" = "box_align" ]; then
++    # decoder box alignment on top of a full SPARROW checkpoint (BASE=<stage2 output>): only the SAM2 decoder is
++    # tuned, with <seg>-only, joint box + <seg> and box-only prompts, so the LLM states and filtration head stay valid
++    out=${2:-work_dirs/sparrow_3b_box_align}
++    python unipixel/train/train.py $common \
++        --model_name_or_path $base \
++        --ddetr_model_path model_zoo/ddetr_sam2 \
++        --sparrow_stage mask_aligned \
++        --sparrow_box True \
++        --box_multimask True \
++        --box_prompt_drop 0.3 \
++        --box_only_prob 0.5 \
++        --tuning_modules sam2_dec \
++        --lora_enable False \
++        --datasets mevis,ref_youtube_vos,ref_davis17:4,revos,mevis_gcg,vidstg_gcg \
++        --sample_frames 8 \
++        --sample_type random \
++        --sample_objects 5 \
++        --max_conv_turns 3 \
++        --max_steps 800 \
++        --gradient_accumulation_steps 8 \
++        --learning_rate 2e-5 \
++        --sam2_lr 2e-5 \
++        --gradient_checkpointing False \
++        --output_dir $out "${@:3}"
++elif [ "$stage" = "stage1" ]; then
++    # joint Stage 1 for a single checkpoint: TSF injection (training only) + LoRA/merger/<seg> head, SAM2 decoder adapted
++    # to joint box + <seg> prompts (jittered GT boxes), RVOS + grounded captioning (MeViS-GCG) data
++    out=${2:-work_dirs/sparrow_3b_stage1}
++    python unipixel/train/train.py $common \
++        --model_name_or_path $base \
++        --use_tsf True \
++        --sparrow_stage mask_aligned \
++        --box_multimask True \
++        --box_prompt_drop 0.5 \
++        --tuning_modules projector,seg,sam2_dec \
++        --lora_enable True \
++        --lora_type qkvo_llm \
++        --lora_r 16 \
++        --lora_alpha 32 \
++        --lora_dropout 0.05 \
++        --lora_lr 1e-4 \
++        --datasets mevis,ref_youtube_vos,ref_davis17:4,revos,mevis_gcg:3,vidstg_gcg:2,hcstvg_gcg \
++        --sample_frames 8 \
++        --sample_type random \
++        --sample_objects 5 \
++        --max_conv_turns 3 \
++        --max_steps 2000 \
++        --gradient_accumulation_steps 8 \
++        --learning_rate 2e-5 \
++        --sam2_lr 1e-5 \
++        --gradient_checkpointing True \
++        --output_dir $out "${@:3}"
++elif [ "$stage" = "eval" ]; then
++    ckpt=${2:-work_dirs/sparrow_3b_stage2}
++    python unipixel/eval/infer_seg.py --dataset ref_davis17 --split val --model_path $ckpt --box_source model \
++        --seg_pred_path $ckpt/ref_davis17_seg --vis_pred_path $ckpt/ref_davis17_vis --workers 4
++    python unipixel/eval/eval_seg.py ref_davis17 $ckpt/ref_davis17_seg
++    rm -rf $ckpt/ref_davis17_seg  # predicted masks are only needed for the metrics
++elif [ "$stage" = "eval_all" ]; then
++    set +e  # a failing benchmark must not stop the remaining ones
++    # every benchmark of the paper with one checkpoint; results (logs, metrics, server submissions) in <ckpt>/results
++    ckpt=${2:-work_dirs/sparrow_3b_stage2}
++    res=$ckpt/results && mkdir -p $res
++    seg() {
++        python unipixel/eval/infer_seg.py --dataset $1 --split $2 --model_path $ckpt --box_source model \
++            --seg_pred_path $res/$1_$2 --vis_pred_path $res/vis --workers 4 > $res/$1_$2.log 2>&1
++    }
++    seg ref_davis17 val && python unipixel/eval/eval_seg.py ref_davis17 $res/ref_davis17_val > $res/ref_davis17_val.txt
++    seg mevis valid_u && python unipixel/eval/eval_seg.py mevis $res/mevis_valid_u > $res/mevis_valid_u.txt
++    rm -rf $res/ref_davis17_val $res/mevis_valid_u
++    python unipixel/eval/infer_gcg.py --model_path $ckpt --val_datasets "mevis_gcg||vidstg_gcg" \
++        --vis_save_path $res/gcg/video_gcg > $res/gcg_infer.log 2>&1
++    python unipixel/eval/eval_gcg.py --vis_save_path $res/gcg --val_datasets "mevis_gcg||vidstg_gcg" --eval_caption > $res/gcg_metrics.txt 2>&1 && rm -rf $res/gcg
++    python unipixel/eval/infer_grounding.py --model_path $ckpt --dataset_name vidstg --split test \
++        --video_dataset_dir data/video_dataset/ --vis_save_path $res/vidstg_vis > $res/vidstg.txt 2>&1
++    rm -rf $res/vidstg_vis
++    # MeViS (val) and Ref-YouTube-VOS (val) are scored by the official servers: zip the predicted masks
++    seg mevis valid && (cd $res/mevis_valid && zip -qr ../mevis_valid_submission.zip .) && rm -rf $res/mevis_valid
++    # Ref-YTVOS valid is scored locally with the ground truth in data/ref_youtube_vos/New/valid/Annotations
++    seg ref_youtube_vos valid && python unipixel/eval/eval_seg.py ref_youtube_vos $res/ref_youtube_vos_valid > $res/ref_youtube_vos_valid.txt
++    rm -rf $res/ref_youtube_vos_valid
++    rm -rf $res/vis
++else
++    echo "usage: bash scripts/sparrow_3b.sh <stage1|stage2|box_align|eval|eval_all> [output_dir]" && exit 1
++fi
+diff --git a/scripts/sparrow_gate_sim.py b/scripts/sparrow_gate_sim.py
+new file mode 100644
+index 0000000..68e0903
+--- /dev/null
++++ b/scripts/sparrow_gate_sim.py
+@@ -0,0 +1,78 @@
++# simulate box rules per sample: python scripts/sparrow_gate_sim.py <box_log.pt> <seg-only dir> <top-1 joint dir> <dataset> [4 more ...]
++# (<seg-only dir> may be <mask dir>:<score dir>, e.g. frame-0 masks of k = 1 with the scores of a k = 2 run)
++# a sample takes the joint (<seg> + top-1 box) result when the rule passes, else the <seg>-only one (all samples count);
++# a box or <seg> mask is "right" when its box has IoU >= 0.5 with the frame-0 ground-truth box
++import json
++import os
++import sys
++
++import cv2
++import numpy as np
++import torch
++from torchvision.ops import box_iou, nms
++
++
++def load(box_log, seg_dir, top1_dir, dataset):
++    mask_dir, seg_dir = seg_dir.split(':') if ':' in seg_dir else (seg_dir, seg_dir)
++    jf = lambda d: {k: (v[0] + v[1]) * 50 for k, v in json.load(open(f'{d}/{dataset}_per_exp.json')).items()}
++    seg_jf, top_jf = jf(seg_dir), jf(top1_dir)
++    rows = []
++    for r in torch.load(box_log):
++        k = r['name'].replace('/', '_')
++        if k not in seg_jf:
++            continue
++        d = os.path.join(mask_dir, r['name'])
++        m = cv2.imread(os.path.join(d, sorted(os.listdir(d))[0]), cv2.IMREAD_GRAYSCALE) > 0
++        h, w = m.shape
++        t = int(r['prob'].argmax())
++        box, gt, seg, agree, ncc = r['refined'][t, None], r['gt'], None, 0., 0
++        if m.any():
++            ys, xs = np.where(m)
++            seg = torch.Tensor([[xs.min() / w, ys.min() / h, (xs.max() + 1) / w, (ys.max() + 1) / h]])
++            agree = float(box_iou(box, seg)[0, 0])
++            areas = cv2.connectedComponentsWithStats(m.astype(np.uint8))[2][1:, cv2.CC_STAT_AREA]
++            ncc = int((areas >= 0.1 * areas.max()).sum())
++        keep = nms(r['refined'], r['prob'], 0.5)
++        hit = lambda b: gt is not None and b is not None and float(box_iou(b, gt[None]).max()) >= 0.5
++        rows.append(dict(d=top_jf[k] - seg_jf[k], p=float(r['prob'][t]), agree=agree, ncc=ncc,
++                         n_hi=int((r['prob'][keep] > 0.5).sum()), has_gt=gt is not None, right=hit(box),
++                         seg_right=hit(seg), oracle=hit(r['proposals'])))
++    return rows, sum(seg_jf.values()), len(seg_jf)
++
++
++sets = [load(*sys.argv[i:i + 4]) for i in range(1, len(sys.argv), 4)]
++names = [sys.argv[i + 3] for i in range(1, len(sys.argv), 4)]
++for name, (rows, total, n) in zip(names, sets):
++    g = [r for r in rows if r['has_gt']]
++    print(f"{name}: {n} samples, {len(rows)} logged, {len(g)} with the target on frame 0 | <seg> right "
++          f"{np.mean([r['seg_right'] for r in g]):.3f}, top-1 right {np.mean([r['right'] for r in g]):.3f}, "
++          f"proposal oracle {np.mean([r['oracle'] for r in g]):.3f} | top-1 score quantiles (.25/.5/.75) "
++          f"{np.quantile([r['p'] for r in rows], [.25, .5, .75]).round(2)}")
++    for cell, sel in [('right box, <seg> right', lambda r: r['right'] and r['seg_right']),
++                      ('right box, <seg> wrong', lambda r: r['right'] and not r['seg_right']),
++                      ('wrong box, <seg> right', lambda r: not r['right'] and r['seg_right']),
++                      ('wrong box, <seg> wrong', lambda r: not r['right'] and not r['seg_right']),
++                      ('no target on frame 0', lambda r: not r['has_gt'])]:
++        d = [r['d'] for r in rows if (r['has_gt'] or cell.startswith('no')) and sel(r)]
++        print(f"  {cell}: {len(d):3d} samples, joint - <seg> J&F {np.mean(d) if d else 0:+.2f}")
++
++rules = {'no boxes': lambda r: False, 'top-1 always': lambda r: True}
++for tau in (0.3, 0.5, 0.7):
++    rules[f'agree >= {tau}'] = lambda r, tau=tau: r['agree'] >= tau
++for po in (0.5, 0.6, 0.7, 0.8, 0.9, 0.95):
++    rules[f'score >= {po}'] = lambda r, po=po: r['p'] >= po
++    for tau in (0.3, 0.5, 0.7):
++        rules[f'agree >= {tau} or score >= {po}'] = lambda r, tau=tau, po=po: r['agree'] >= tau or r['p'] >= po
++        rules[f'agree >= {tau} and score >= {po}'] = lambda r, tau=tau, po=po: r['agree'] >= tau and r['p'] >= po
++for name in list(rules)[2:]:
++    rules[f'{name}, one <seg> part'] = lambda r, f=rules[name]: f(r) and r['ncc'] <= 1
++    rules[f'{name}, one box > 0.5'] = lambda r, f=rules[name]: f(r) and r['n_hi'] <= 1
++
++res = []
++for name, rule in rules.items():
++    jf = [(total + sum(r['d'] for r in rows if rule(r))) / n for rows, total, n in sets]
++    res.append((sum(jf), name, jf, [np.mean([rule(r) for r in rows]) for rows, _, _ in sets]))
++res.sort(reverse=True)
++print(f"{'rule':<52}" + ''.join(f'{x[:12]:>14}' for x in names) + '      sum   boxed share')
++for s, name, jf, boxed in [x for x in res if x[1] in ('no boxes', 'top-1 always', 'agree >= 0.5')] + res[:25]:
++    print(f'{name:<52}' + ''.join(f'{x:14.2f}' for x in jf) + f'{s:9.2f}   ' + ' '.join(f'{b:.2f}' for b in boxed))
+diff --git a/unipixel/constants.py b/unipixel/constants.py
+index 8cd68cf..c475374 100755
+--- a/unipixel/constants.py
++++ b/unipixel/constants.py
+@@ -5,3 +5,6 @@ IGNORE_INDEX = -100
+ REF_TOKEN = '<|ref|>'
+ SEG_TOKEN = '<|seg|>'
+ MEM_TOKEN = '<|mem|>'
++
++# SPARROW target-specific tracked features (TSF), replaced by crop features of the tracked target
++TSF_TOKEN = '<|tsf|>'
+diff --git a/unipixel/dataset/collator.py b/unipixel/dataset/collator.py
+index 836d07d..2f5bbe2 100644
+--- a/unipixel/dataset/collator.py
++++ b/unipixel/dataset/collator.py
+@@ -34,8 +34,15 @@ class HybridDataCollator(object):
+                 data[key] = torch.cat([d[key] for d in batch])
+ 
+         for key in ('frames', 'frame_size', 'point_coords', 'point_labels', 'point_frames', 'refer_mask',
+-                    'label_obj_to_frame_idx', 'label_mask', 'meta'):
++                    'label_obj_to_frame_idx', 'label_mask', 'label_boxes', 'meta'):
+             if key in batch[0]:
+                 data[key] = [d[key] for d in batch]
+ 
++        # SPARROW TSF inputs are optional per sample (randomly dropped), so batch only the samples that have them
++        if any('tsf_pixel_values' in d for d in batch):
++            for key in ('tsf_pixel_values', 'tsf_grid_thw'):
++                data[key] = torch.cat([d[key] for d in batch if key in d])
++            for key in ('tsf_counts', 'tsf_boxes'):
++                data[key] = [d.get(key) for d in batch]
++
+         return data
+diff --git a/unipixel/dataset/hybrid.py b/unipixel/dataset/hybrid.py
+index 6c99927..88b5227 100644
+--- a/unipixel/dataset/hybrid.py
++++ b/unipixel/dataset/hybrid.py
+@@ -104,10 +104,18 @@ class HybridDataset(Dataset):
+             data['frames'] = self.sam2_transform(meta['frames'])
+ 
+         for key in ('frame_size', 'point_coords', 'point_labels', 'point_frames', 'label_obj_to_frame_idx',
+-                    'label_mask'):
++                    'label_mask', 'label_boxes'):
+             if key in meta:
+                 data[key] = meta[key]
+ 
++        if 'tsf_crops' in meta:
++            # SPARROW TSF crops are encoded like images by the spatial encoder (crop sizes are multiples of 28)
++            tsf = self.processor.image_processor(images=meta['tsf_crops'], return_tensors='pt')
++            data['tsf_pixel_values'] = tsf['pixel_values']
++            data['tsf_grid_thw'] = tsf['image_grid_thw']
++            data['tsf_counts'] = meta['tsf_counts']
++            data['tsf_boxes'] = meta['tsf_boxes']
++
+         if 'refer_mask' in meta:
+             # ensure refer mask has the correct size
+             refer_mask = meta['refer_mask']
+diff --git a/unipixel/dataset/sub_classes/segmentation.py b/unipixel/dataset/sub_classes/segmentation.py
+index db11965..60f799b 100644
+--- a/unipixel/dataset/sub_classes/segmentation.py
++++ b/unipixel/dataset/sub_classes/segmentation.py
+@@ -15,9 +15,9 @@ from PIL import Image
+ from pycocotools.coco import COCO
+ from torch.utils.data import Dataset
+ 
+-from unipixel.constants import SEG_TOKEN
++from unipixel.constants import SEG_TOKEN, TSF_TOKEN
+ from unipixel.dataset.hybrid import DATASETS
+-from unipixel.dataset.utils import build_obj_to_frame_idx, process_masks
++from unipixel.dataset.utils import build_obj_to_frame_idx, build_tsf_crops, process_instance_boxes, process_masks
+ from unipixel.utils.io import load_frames, load_frames_with_stride
+ from .utils import REFER
+ 
+@@ -73,6 +73,10 @@ SEG_VIDEO_QUERY_PROMPTS = [
+     'What is the {}? Please output the segmentation mask.',
+ ]
+ 
++# SPARROW / VideoGLaMM grounded conversation generation prompt
++GCG_PROMPT = ('Could you please give me a detailed description of the video? Please respond with interleaved '
++              'segmentation masks for the corresponding parts of the answer.')
++
+ SEG_RESPONSES = [
+     f'The target is {SEG_TOKEN}.',
+     f'The segmentation result is {SEG_TOKEN}.',
+@@ -180,7 +184,8 @@ class SegmentationDataset(Dataset):
+         else:
+             samples = anno['samples']
+ 
+-        label_mask = []
++        label_mask, label_boxes = [], []
++        tsf_crops, tsf_counts, tsf_boxes = [], [], []
+ 
+         for sample in samples:
+             if sample['type'] == 'query':
+@@ -208,9 +213,38 @@ class SegmentationDataset(Dataset):
+             elif sample['type'] == 'description':
+                 question = random.choice(SEG_DESCRIPTION_PROMPTS).format(sample['query'])
+                 response = random.choice(SEG_RESPONSES)
++            elif sample['type'] == 'stvg':
++                # spatio-temporal sentence grounding, asked as in the VidSTG evaluation
++                if sample['qtype'] == 'interrogative':
++                    question = f"{sample['query']} Please respond with segmentation masks."
++                else:
++                    question = f"Can you segment {sample['query']} in this video?"
++                response = random.choice(SEG_RESPONSES)
++            elif sample['type'] == 'gcg':
++                # grounded conversation generation: <p>phrase</p> <seg> for every grounded phrase of the caption
++                question = GCG_PROMPT
++                response = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', rf'<p>\1</p> {SEG_TOKEN}', sample['caption'])
+             else:
+                 raise KeyError(f'unknown sample type: {sample}')
+ 
++            masks = process_masks(sample, frame_size, inds)
++            label_mask.append(masks)
++
++            # SPARROW proposal targets: per-instance boxes on the first sampled frame (the SAM2 prompt frame)
++            label_boxes += process_instance_boxes(sample, frame_size, inds[0])
++
++            # SPARROW TSF (training only): crops of the tracked target from its masks, appended as <tsf> tokens.
++            # They are randomly dropped since inference runs without them by default.
++            if getattr(self.model_args, 'use_tsf', False) and sample['type'] != 'gcg' and \
++                    random.random() >= self.model_args.tsf_drop:
++                for obj_masks in masks:
++                    crops, boxes = build_tsf_crops(frames, obj_masks, crop_size=self.model_args.tsf_crop_size)
++                    if len(crops) > 0:
++                        question = f'{question} {TSF_TOKEN * min(self.model_args.tsf_k, len(crops))}'
++                        tsf_crops += crops
++                        tsf_counts.append(len(crops))
++                        tsf_boxes.append(boxes)
++
+             if len(messages) == 1:
+                 messages[0]['content'].append({'type': 'text', 'text': question})
+             else:
+@@ -218,9 +252,6 @@ class SegmentationDataset(Dataset):
+ 
+             messages.append({'role': 'assistant', 'content': response})
+ 
+-            masks = process_masks(sample, frame_size, inds)
+-            label_mask.append(masks)
+-
+         # label_mask: num_turns * num_turn_obj * num_sampled_frames * height * width
+         label_mask = torch.stack([torch.stack(o) for t in label_mask for o in t]).transpose(0, 1)
+         assert label_mask.shape[2:] == frame_size
+@@ -241,7 +272,11 @@ class SegmentationDataset(Dataset):
+             frames=frames,
+             frame_size=frame_size,
+             label_obj_to_frame_idx=label_obj_to_frame_idx,
+-            label_mask=label_mask)
++            label_mask=label_mask,
++            label_boxes=label_boxes)
++
++        if len(tsf_crops) > 0:
++            meta.update(tsf_crops=tsf_crops, tsf_counts=tsf_counts, tsf_boxes=torch.cat(tsf_boxes))
+ 
+         return meta
+ 
+@@ -397,6 +432,177 @@ class MeViSDataset(SegmentationDataset):
+         return annos
+ 
+ 
++@DATASETS.register(name='mevis_gcg')
++class MeViSGCGDataset(SegmentationDataset):
++    """
++    Video GCG captions of VideoGLaMM on MeViS videos: '[phrase](obj ids)' in the caption is grounded by the masks of
++    the MeViS expression with the same objects (or of the single-object expressions combined).
++    """
++
++    CAPTION_ROOT = 'data/videoglamm_gcg/mevis_gcg/train'
++
++    SOURCE = 'mevis_gcg'
++
++    @classmethod
++    def load_annos(self, split='train'):
++        assert split == 'train'
++
++        meta_dict = nncore.load(MeViSDataset.META_DICT_TRAIN, object_pairs_hook=OrderedDict)['videos']
++        mask_dict = nncore.load(MeViSDataset.MASK_DICT_TRAIN)
++
++        annos = []
++        for path in nncore.ls(self.CAPTION_ROOT, ext='json'):
++            vid = nncore.pure_name(path)
++            if vid not in meta_dict:
++                continue
++            meta, caption = meta_dict[vid], nncore.load(nncore.join(self.CAPTION_ROOT, path))['caption']
++
++            # object ids -> annotation ids, from the expressions of this video
++            obj_to_anno = dict()
++            for exp in meta['expressions'].values():
++                obj_to_anno[tuple(sorted(int(o) for o in exp['obj_id']))] = [str(a) for a in exp['anno_id']]
++
++            masks = []
++            for ids in re.findall(r'\[[^\]]+\]\(([^)]+)\)', caption):
++                ids = tuple(sorted(int(i) for i in ids.split(',')))
++                anno_ids = obj_to_anno.get(ids) or sum([obj_to_anno.get((i, ), []) for i in ids], [])
++                if len(anno_ids) == 0 or any(a not in mask_dict for a in anno_ids):
++                    break
++                masks.append([m for m in zip(*[mask_dict[a] for a in anno_ids])])
++
++            if len(masks) == 0 or len(masks) != len(re.findall(r'\[[^\]]+\]\([^)]+\)', caption)):
++                continue
++
++            sample = dict(qid=vid, type='gcg', caption=caption, mask_type='rle', masks=masks)
++            annos.append(
++                dict(
++                    source=self.SOURCE,
++                    data_type='seg_video',
++                    frames=[nncore.join(MeViSDataset.DATA_ROOT_TRAIN, vid, f'{n}.jpg') for n in meta['frames']],
++                    vid=vid,
++                    samples=[sample]))
++
++        return annos
++
++
++class VideoGCGFolderDataset(SegmentationDataset):
++    """
++    Video GCG of VideoGLaMM stored per video: '[phrase](obj id)' captions in <ROOT>/train_captions/<vid>.json, sampled
++    frames in <ROOT>/train/<vid>/frames and binary masks in <ROOT>/train/<vid>/masks/<obj id:03d>/<frame>.png.
++    """
++
++    ROOT = None
++
++    @classmethod
++    def load_annos(self, split='train'):
++        assert split == 'train'
++
++        annos = []
++        for path in nncore.ls(nncore.join(self.ROOT, 'train_captions'), ext='json'):
++            vid = nncore.pure_name(path)
++            caption = nncore.load(nncore.join(self.ROOT, 'train_captions', path))['caption']
++            vid_dir = nncore.join(self.ROOT, 'train', vid)
++
++            obj_ids = re.findall(r'\[[^\]]+\]\(([^)]+)\)', caption)
++            if len(obj_ids) == 0 or not nncore.is_dir(nncore.join(vid_dir, 'frames')):
++                continue
++
++            frames = sorted(nncore.ls(nncore.join(vid_dir, 'frames')))
++            masks = [[nncore.join(vid_dir, 'masks', f'{int(o):03d}', f) for f in frames] for o in obj_ids]
++            if not all(nncore.is_file(m[0]) for m in masks):
++                continue
++
++            sample = dict(qid=vid, type='gcg', caption=caption, mask_type='image_sep', masks=masks)
++            annos.append(
++                dict(
++                    source=self.SOURCE,
++                    data_type='seg_video',
++                    frames=[nncore.join(vid_dir, 'frames', f) for f in frames],
++                    vid=vid,
++                    samples=[sample]))
++
++        return annos
++
++
++@DATASETS.register(name='vidstg_gcg')
++class VidSTGGCGDataset(VideoGCGFolderDataset):
++
++    ROOT = 'data/videoglamm_gcg/vidstg_gcg'
++
++    SOURCE = 'vidstg_gcg'
++
++
++@DATASETS.register(name='hcstvg_gcg')
++class HCSTVGGCGDataset(VideoGCGFolderDataset):
++
++    ROOT = 'data/videoglamm_gcg/hcstvg_gcg'
++
++    SOURCE = 'hcstvg_gcg'
++
++
++class VideoSTVGFolderDataset(VideoGCGFolderDataset):
++    """
++    Spatio-temporal sentence grounding (SPARROW's Stage 1 data is mostly HC-STVG-style) on the masked GCG folders.
++    With ANNO_FILE (VidSTG train): every declarative and interrogative query whose target tube covers the sampled
++    frames, with the target's masks. Without (HC-STVG): the caption without its grounding marks, whose first phrase
++    is the target person.
++    """
++
++    ANNO_FILE = None
++
++    @classmethod
++    def load_annos(self, split='train'):
++        queries = defaultdict(list)
++        if self.ANNO_FILE is not None:
++            for x in nncore.load(self.ANNO_FILE)['videos']:
++                queries[x['original_video_id']].append(x)
++
++        annos = []
++        for anno in super().load_annos(split=split):
++            gcg = anno['samples'][0]
++            if self.ANNO_FILE is None:
++                query = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', gcg['caption'])
++                anno['samples'] = [dict(qid=anno['vid'], type='stvg', query=query, qtype='declarative',
++                                        mask_type='image_sep', masks=gcg['masks'][:1])]
++                annos.append(anno)
++                continue
++
++            names = [nncore.pure_name(f) for f in anno['frames']]
++            samples, seen = [], set()
++            for x in queries[anno['vid']]:
++                masks = [nncore.join(self.ROOT, 'train', anno['vid'], 'masks', f"{x['target_id']:03d}", f'{n}.png')
++                         for n in names]
++                key = (x['caption'].strip(), x['target_id'])
++                if key in seen or not (x['tube_start_frame'] <= int(names[0]) and int(names[-1]) <= x['tube_end_frame']
++                                       and nncore.is_file(masks[0])):
++                    continue
++                seen.add(key)
++                samples.append(dict(qid=f"{anno['vid']}_{x['video_id']}", type='stvg', query=x['caption'].strip(),
++                                    qtype=x['qtype'], mask_type='image_sep', masks=[masks]))
++            # one query per sample (single turn, as in the evaluation)
++            annos += [dict(anno, samples=[s]) for s in samples]
++
++        return annos
++
++
++@DATASETS.register(name='vidstg_ref')
++class VidSTGRefDataset(VideoSTVGFolderDataset):
++
++    ROOT = 'data/videoglamm_gcg/vidstg_gcg'
++
++    ANNO_FILE = 'data/video_dataset/processed/vidstg/vidstg_annotations/train.json'
++
++    SOURCE = 'vidstg_ref'
++
++
++@DATASETS.register(name='hcstvg_ref')
++class HCSTVGRefDataset(VideoSTVGFolderDataset):
++
++    ROOT = 'data/videoglamm_gcg/hcstvg_gcg'
++
++    SOURCE = 'hcstvg_ref'
++
++
+ @DATASETS.register(name='lvvis')
+ class LVVISDataset(SegmentationDataset):
+ 
+@@ -462,6 +668,7 @@ class RefYouTubeVOSDataset(SegmentationDataset):
+ 
+     META_DICT_TRAIN = 'data/ref_youtube_vos/meta_expressions/train/meta_expressions.json'
+     META_DICT_VALID = 'data/ref_youtube_vos/meta_expressions/valid/meta_expressions.json'
++    META_DICT_TEST = 'data/ref_youtube_vos/meta_expressions/test/meta_expressions.json'
+ 
+     MASK_DICT = 'data/ref_youtube_vos/mask_dict.pkl'
+ 
+@@ -479,6 +686,9 @@ class RefYouTubeVOSDataset(SegmentationDataset):
+             data_root = self.DATA_ROOT_TRAIN
+         else:
+             meta_dict = nncore.load(self.META_DICT_VALID, object_pairs_hook=OrderedDict)['videos']
++            # the valid meta also lists the 305 test videos, keep the 202 valid ones (834 expressions)
++            test_vids = nncore.load(self.META_DICT_TEST)['videos']
++            meta_dict = OrderedDict((k, v) for k, v in meta_dict.items() if k not in test_vids)
+             data_root = self.DATA_ROOT_VALID
+ 
+         annos, idx = [], 0
+@@ -537,8 +747,10 @@ class RefDAVIS17Dataset(SegmentationDataset):
+ 
+         assert len(mask_dict) == sum([len(v['expressions']) for v in meta_dict.values()])
+ 
++        # mask_dict is indexed in sorted video / expression id order (as in the official evaluation), not file order:
++        # the file order pairs about 1/3 of the expressions with the masks of other expressions
+         annos, idx = [], 0
+-        for vid, meta in meta_dict.items():
++        for vid, meta in sorted(meta_dict.items()):
+             frames = meta['frames']
+ 
+             anno = dict(
+@@ -548,7 +760,7 @@ class RefDAVIS17Dataset(SegmentationDataset):
+                 vid=vid,
+                 samples=[])
+ 
+-            for qid, obj in meta['expressions'].items():
++            for qid, obj in sorted(meta['expressions'].items()):
+                 sample = dict(
+                     qid=qid,
+                     type='query',
+diff --git a/unipixel/dataset/utils.py b/unipixel/dataset/utils.py
+index f7724b6..3189cfd 100644
+--- a/unipixel/dataset/utils.py
++++ b/unipixel/dataset/utils.py
+@@ -471,6 +471,56 @@ def process_masks(sample, frame_size, inds):
+     return masks
+ 
+ 
++def process_instance_boxes(sample, frame_size, ind):
++    """
++    Normalized xyxy boxes of every instance of every object in `sample` on frame `ind` (SPARROW proposal targets).
++    Multi-instance RLE objects (e.g. "the three horses") keep one box per instance, other mask types use the box of
++    the merged mask. Returns one (num_instances, 4) tensor per object, empty if the object is absent on that frame.
++    """
++    h, w = frame_size
++
++    def to_boxes(masks):
++        boxes = []
++        for mask in masks:
++            ys, xs = torch.nonzero(mask > 0, as_tuple=True)
++            if ys.numel() > 0:
++                boxes.append(torch.Tensor([xs.min(), ys.min(), xs.max() + 1, ys.max() + 1]) / torch.Tensor([w, h, w, h]))
++        return torch.stack(boxes) if len(boxes) > 0 else torch.zeros(0, 4)
++
++    if sample['mask_type'] != 'rle':
++        return [to_boxes([obj_masks[0]]) for obj_masks in process_masks(sample, frame_size, [ind])]
++
++    raw_masks = nncore.load(sample['masks']) if isinstance(sample['masks'], str) else sample['masks']
++    boxes = []
++    for raw_obj_masks in raw_masks:
++        # decode each instance of this object separately by wrapping it as a single-instance sample
++        inst_masks = [process_masks({**sample, 'masks': [[[rle]]]}, frame_size, [0])[0][0] for rle in raw_obj_masks[ind]]
++        boxes.append(to_boxes(inst_masks))
++    return boxes
++
++
++def build_tsf_crops(frames, obj_masks, crop_size=224, context=0.1):
++    """
++    Crops of a tracked target for SPARROW TSF: one crop around the target box (with some context) on every frame where
++    the target is visible. frames: (T, H, W, 3) uint8, obj_masks: T masks of shape (H, W). Returns the crops as
++    (3, crop_size, crop_size) uint8 tensors and their normalized xyxy boxes (N, 4).
++    """
++    h, w = frames.shape[1:3]
++    crops, boxes = [], []
++    for frame, mask in zip(frames, obj_masks):
++        ys, xs = torch.nonzero(mask > 0, as_tuple=True)
++        if ys.numel() == 0:
++            continue
++        x1, y1, x2, y2 = xs.min().item(), ys.min().item(), xs.max().item() + 1, ys.max().item() + 1
++        dx, dy = context * (x2 - x1), context * (y2 - y1)
++        x1, y1, x2, y2 = max(0, int(x1 - dx)), max(0, int(y1 - dy)), min(w, int(x2 + dx)), min(h, int(y2 + dy))
++        crop = frame[y1:y2, x1:x2].permute(2, 0, 1)[None].float()
++        crop = torch.nn.functional.interpolate(crop, size=(crop_size, crop_size), mode='bilinear', antialias=True)
++        crops.append(crop[0].round().clamp(0, 255).to(torch.uint8))
++        boxes.append([x1 / w, y1 / h, x2 / w, y2 / h])
++    return crops, torch.Tensor(boxes).reshape(-1, 4)
++
++
+ def build_obj_to_frame_idx(label_mask, batch_mode):
+     step_t_obj_to_frame_idx = [[]] if batch_mode else [[] for _ in range(label_mask.size(0))]
+ 
+diff --git a/unipixel/eval/eval_gcg.py b/unipixel/eval/eval_gcg.py
+new file mode 100644
+index 0000000..0b3ed26
+--- /dev/null
++++ b/unipixel/eval/eval_gcg.py
+@@ -0,0 +1,464 @@
++import sys
++sys.path.append("working")
++import os
++import argparse
++from collections import defaultdict
++import json
++import re
++from tqdm import tqdm
++import cv2
++import torch
++import numpy as np
++from PIL import Image
++import skimage
++
++from working.util.dataset import ValGCGDataset
++from working.util.grounding_utils.box_ops import masks_to_boxes
++from working.util.grounding_utils.box_ops import np_box_iou
++
++    
++##########################################################################
++#### Calculate mask-mIoU
++
++def compute_iou(mask1, mask2):
++    '''
++        mask1: (H,W) or (T,H,W)
++        mask2: (H,W) or (T,H,W)
++    '''
++    intersection = np.logical_and(mask1, mask2)
++    union = np.logical_or(mask1, mask2)
++    iou = np.sum(intersection) / np.sum(union)
++
++    return iou
++
++
++def compute_miou(pred_masks, gt_masks):
++    '''
++        pred_masks  : N1 x (H,W) or N1 x (T,H,W)
++        gt_masks    : N2 x (H,W) or N2 x (T,H,W)
++    '''
++    # Computing mIoU between predicted masks and ground truth masks
++    iou_matrix = np.zeros((len(pred_masks), len(gt_masks)))
++    for i, pred_mask in enumerate(pred_masks):
++        for j, gt_mask in enumerate(gt_masks):
++            iou_matrix[i, j] = compute_iou(pred_mask, gt_mask)
++
++    # One-to-one pairing and mean IoU calculation
++    paired_iou = []
++    while iou_matrix.size > 0 and np.max(iou_matrix) > 0:
++        max_iou_idx = np.unravel_index(np.argmax(iou_matrix, axis=None), iou_matrix.shape)
++        paired_iou.append(iou_matrix[max_iou_idx])
++        iou_matrix = np.delete(iou_matrix, max_iou_idx[0], axis=0)
++        iou_matrix = np.delete(iou_matrix, max_iou_idx[1], axis=1)
++
++    return np.mean(paired_iou) if paired_iou else 0.0
++
++def evaluate_mask_miou(all_pred_masks, all_gt_masks):
++    # Load predictions
++
++    mious = []
++
++    for pred_masks, gt_masks in tqdm(zip(all_pred_masks, all_gt_masks), total=len(all_pred_masks)):
++        # Compute and save the mIoU for the current image
++        mious.append(compute_miou(pred_masks.values(), gt_masks.values()))
++
++    print('mious', mious)
++    
++    # Report mean IoU across all videos
++    mean_miou = np.mean(mious) if mious else 0.0  # If list is empty, return 0.0
++
++    # print(f"Mean IoU (mIoU) across all videos: {mean_miou:.3f}")
++    print(f"\033[92mMean IoU (mIoU) across all videos: {mean_miou}\033[0m")
++
++    
++
++##########################################################################
++#### Calculate Recall
++
++
++def compute_iou_matrix(pred_masks, gt_masks):
++    '''
++        pred_masks  : N1 x (H,W) or N1 x (T,H,W)
++        gt_masks    : N2 x (H,W) or N2 x (T,H,W)
++    '''
++    iou_matrix = np.zeros((len(pred_masks), len(gt_masks)))
++    for i, pred_mask in enumerate(pred_masks):
++        for j, gt_mask in enumerate(gt_masks):
++            iou_matrix[i, j] = compute_iou(pred_mask, gt_mask)
++
++    return iou_matrix
++
++# Load pre-trained model tokenizer and model for evaluation
++from transformers import AutoTokenizer, AutoModel
++bert_tokenizer = AutoTokenizer.from_pretrained("bert-base-uncased")
++bert_model = AutoModel.from_pretrained("bert-base-uncased")
++
++def get_bert_embedding(text):
++    inputs = bert_tokenizer(text, return_tensors="pt", max_length=512, truncation=True)
++    outputs = bert_model(**inputs)
++    # Use the mean of the last hidden states as sentence embedding
++    sentence_embedding = torch.mean(outputs.last_hidden_state[0], dim=0).detach().numpy()
++
++    return sentence_embedding
++
++from sklearn.metrics.pairwise import cosine_similarity
++def text_similarity_bert(str1, str2):
++    emb1 = get_bert_embedding(str1)
++    emb2 = get_bert_embedding(str2)
++
++    return cosine_similarity([emb1], [emb2])[0, 0]
++
++
++def find_best_matches(gt_masks, gt_labels, pred_masks, pred_labels, iou_threshold=0.5, text_sim_threshold=0.5):
++    '''
++        gt_masks    : N1 x (H,W) or N1 x (T,H,W)
++        gt_labels   : list of labels/phrases
++        
++        pred_masks  : N2 x (H,W) or N1 x (T,H,W)
++        pred_labels : list of labels/phrases
++        
++        iou_threshold       :
++        text_sim_threshold  : 
++        
++    '''
++    best_matches = []
++
++    # Compute pair - wise IoU
++    # pred_masks = [maskUtils.decode(ann['segmentation']) for ann in dt_anns]
++    # gt_masks = [maskUtils.decode(ann['segmentation']) for ann in gt_anns]
++    ious = compute_iou_matrix(gt_masks, pred_masks)
++
++    text_sims = np.zeros((len(gt_labels), len(pred_labels)))
++
++    for i, gt_label in enumerate(gt_labels):
++        for j, dt_label in enumerate(pred_labels):
++            text_sims[i, j] = text_similarity_bert(gt_label, dt_label)
++
++    # Find one-to-one matches satisfying both IoU and text similarity thresholds
++    while ious.size > 0:
++        max_iou_idx = np.unravel_index(np.argmax(ious), ious.shape)
++        if ious[max_iou_idx] < iou_threshold or text_sims[max_iou_idx] < text_sim_threshold:
++            break  # No admissible pair found
++
++        best_matches.append(max_iou_idx)
++
++        # Remove selected annotations from consideration
++        ious[max_iou_idx[0], :] = 0
++        ious[:, max_iou_idx[1]] = 0
++        text_sims[max_iou_idx[0], :] = 0
++        text_sims[:, max_iou_idx[1]] = 0
++
++    return best_matches  # List of index pairs [(gt_idx, dt_idx), ...]
++
++
++def evaluate_recall_with_mapping(all_gt_masks, all_gt_phrases, all_pred_masks, all_pred_phrases, 
++                                 iou_threshold=0.5, text_sim_threshold=0.5):
++
++    true_positives = 0
++    actual_positives = 0
++
++    for gt_masks, gt_labels, pred_masks, pred_labels in tqdm(zip(all_gt_masks, all_gt_phrases, all_pred_masks, all_pred_phrases), total=len(all_gt_masks)): 
++        try:
++            
++            actual_positives += len(gt_labels)
++            # Find best matching pairs
++            best_matches = find_best_matches(gt_masks.values(), gt_labels, pred_masks.values(), pred_labels, iou_threshold, text_sim_threshold)
++            true_positives += len(best_matches)
++            
++        except Exception as e:
++            print(e)
++
++    recall = true_positives / actual_positives if actual_positives > 0 else 0
++
++    # print(f"Recall: {recall:.3f}")
++    print(f"\033[92mRecall: {recall:.3f}\033[0m")
++
++    
++
++
++
++##########################################################################
++
++
++def parse_args():
++    parser = argparse.ArgumentParser(description="Evaluate GCG Task")
++    parser.add_argument("--video_dataset_dir", default='data/video_dataset/', type=str)
++    
++    parser.add_argument("--vis_save_path", default="vis_output/unipixel_gcg", type=str)
++    parser.add_argument("--dataset_name", default="video_gcg", type=str, choices=["video_gcg"])    
++    parser.add_argument("--val_datasets", default="video_gcg||mevis_gcg||vidstg_gcg", type=str)
++    
++    parser.add_argument("--eval_miou", action="store_true", default=True)
++    parser.add_argument("--eval_recall", action="store_true", default=True)
++    parser.add_argument("--eval_caption", action="store_true", default=False)
++    parser.add_argument("--use_clair", action="store_true", default=False)
++    
++    return parser.parse_args()
++
++
++args = parse_args()
++
++# Load dataset
++base_video_dataset_dir = args.video_dataset_dir
++
++if args.dataset_name == "video_gcg":
++
++    image_size = 224
++    sample_fps = 1
++    
++    eval_dataset = ValGCGDataset(args.video_dataset_dir, val_datasets=args.val_datasets)
++
++else:
++    raise ValueError(f"Invalid dataset name: {args.dataset_name}")
++
++
++##########################################################################
++import json
++
++all_res = []
++
++print('eval_dataset', len(eval_dataset))
++for idx in tqdm(range(len(eval_dataset))):
++    
++    try:
++    
++        save_dir_for_current_video = os.path.join(args.vis_save_path, args.dataset_name, f"{idx:06d}")
++        print(save_dir_for_current_video)
++        
++        saved_file = os.path.join(save_dir_for_current_video, "res.json")
++        
++        if os.path.exists(saved_file):
++            with open(saved_file, 'r') as file:
++                res = json.load(file)
++                all_res.append(res)
++                
++    
++    except Exception as e:
++        print(f"Error in processing {idx}: {e}")
++        all_res.append(None)
++
++print('all_res', len(all_res))
++
++##########################################################################
++#### Loop over and calculate metrics
++
++import cv2
++import os
++import skimage
++    
++# miou
++if args.eval_miou:
++    mious = []
++# recall
++if args.eval_recall:
++    iou_threshold=0.5
++    text_sim_threshold=0.5
++    true_positives = 0
++    actual_positives = 0
++# caption quality
++if args.eval_caption:
++    all_gt_references = []
++    all_pred_captions = []
++
++for idx in tqdm(range(len(all_res))):
++
++    res = all_res[idx]
++
++    try:
++
++        gt_text = res['gt_text']
++        pred_text = res['pred_text']
++        
++        gt_text_cleaned = res['gt_text_cleaned']
++        pred_text_cleaned = res['pred_text_cleaned']
++        
++        gt_phrases = res['gt_phrases']
++        pred_phrases = res['pred_phrases']
++
++        
++        save_dir_for_current_video = os.path.join(args.vis_save_path, args.dataset_name, f"{idx:06d}")
++
++        img_frames_dir = os.path.join(save_dir_for_current_video, "img_frames")
++        filenames = os.listdir(img_frames_dir)
++        sorted_filenames = sorted(filenames, key=lambda x: int(re.search(r'\d+', x).group()))
++        
++        
++        # Load images, masks if needed
++        if args.eval_miou or args.eval_recall:
++            
++            images = []
++            for filename in sorted_filenames:
++                if filename.endswith(".jpg"):
++                    image_path = os.path.join(img_frames_dir, filename)
++                    image = cv2.imread(image_path)
++                    image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
++                    images.append(image)
++                    
++            gt_masks = {}
++            for obj_id in range(len(res['gt_phrases'])):
++                obj_dir = os.path.join(save_dir_for_current_video, f"gt_masks_{obj_id}")
++                gt_masks[obj_id] = []
++                
++                for ti in range(len(images)):
++                    mask_path = os.path.join(obj_dir, f"mask_{ti}.png")
++                    mask_img = skimage.io.imread(mask_path)
++                    gt_masks[obj_id].append(mask_img)
++            
++            pred_masks = {}
++            for obj_id in range(len(res['pred_phrases'])):
++                obj_dir = os.path.join(save_dir_for_current_video, f"pred_masks_{obj_id}")
++                pred_masks[obj_id] = []
++                
++                for ti in range(len(images)):
++                    mask_path = os.path.join(obj_dir, f"mask_{ti}.png")
++                    mask_img = skimage.io.imread(mask_path)
++                    pred_masks[obj_id].append(mask_img)
++
++        
++        # miou
++        if args.eval_miou:
++            mious.append(compute_miou(pred_masks.values(), gt_masks.values()))
++        # recall
++        if args.eval_recall:
++            actual_positives += len(gt_phrases)
++            best_matches = find_best_matches(gt_masks.values(), gt_phrases, pred_masks.values(), pred_phrases, iou_threshold, text_sim_threshold)
++            true_positives += len(best_matches)
++        
++        # caption
++        if args.eval_caption:
++            all_gt_references.append(gt_text_cleaned)
++            all_pred_captions.append(pred_text_cleaned)
++        
++    except Exception as e:
++        print(f"Error in processing {idx}: {e}")
++        
++        # miou
++        if args.eval_miou:
++            mious.append(0.0)
++        # recall
++        if args.eval_recall:
++            actual_positives += len(gt_phrases)
++            true_positives   += 0
++        
++        # caption
++        if args.eval_caption:
++            all_gt_references.append(gt_text_cleaned)
++            all_pred_captions.append('')
++        
++        
++# Report mean IoU across all videos
++if args.eval_miou:
++    mean_miou = np.mean(mious) if mious else 0.0  # If list is empty, return 0.0
++    print(f"\033[92mMean IoU (mIoU) across all videos: {mean_miou}\033[0m")
++
++# Recall
++if args.eval_recall:
++    recall = true_positives / actual_positives if actual_positives > 0 else 0
++    print(f"\033[92mRecall: {recall:.3f}\033[0m")
++
++
++
++##########################################################################
++#### Calculate Caption Quality
++
++def eval_caption_quality(all_gt_references, all_pred_captions):
++    references = {}
++    captions = {}
++
++    k = 0
++    for gt_ref, pred_caption in tqdm(zip(all_gt_references, all_pred_captions), total=len(all_gt_references)):
++        if len(gt_ref) > 2000:
++            gt_ref = gt_ref[:2000]
++        if len(pred_caption) > 2000:
++            pred_caption = pred_caption[:2000]
++        references[str(k)] = [gt_ref]
++        captions[str(k)] = [pred_caption]
++        k += 1
++        
++    # Save them as correct json files
++    import json
++
++    new_cap = []
++    for k, v in captions.items():
++        new_cap.append({'image_id': k, 'caption': v[0]})
++
++    new_ref = {'info': [], 'images': [], 'annotations': []}
++    for k, refs in references.items():
++        new_ref['images'].append({'id': k})
++        for ref in refs:
++            new_ref['annotations'].append({'image_id': k, 'id': k, 'caption': ref})
++
++    with open('tmp_references.json', 'w') as fgts:
++        json.dump(new_ref, fgts)
++    with open('tmp_captions.json', 'w') as fres:
++        json.dump(new_cap, fres)
++    
++    ##
++    from pycocotools.coco import COCO
++    from pycocoevalcap.eval import COCOEvalCap
++
++    annotation_file = 'tmp_references.json'
++    results_file    = 'tmp_captions.json'
++
++    # create coco object and coco_result object
++    coco = COCO(annotation_file)
++    coco_result = coco.loadRes(results_file)
++
++    # create coco_eval object by taking coco and coco_result
++    coco_eval = COCOEvalCap(coco, coco_result)
++
++    # evaluate results
++    # SPICE will take a few minutes the first time, but speeds up due to caching
++    coco_eval.evaluate()
++
++    # print output evaluation scores
++    for metric, score in coco_eval.eval.items():
++        # print(f'{metric}: {score:.3f}')
++        print(f'\033[92m{metric}: {score:.3f}\033[0m')
++
++        
++def eval_caption_quality_with_clair(all_gt_references, all_pred_captions):
++    from util.clair import clair
++
++    references = {}
++    captions = {}
++
++    k = 0
++    for gt_ref, pred_caption in tqdm(zip(all_gt_references, all_pred_captions), total=len(all_gt_references)):
++        if len(gt_ref) > 2000:
++            gt_ref = gt_ref[:2000]
++        if len(pred_caption) > 2000:
++            pred_caption = pred_caption[:2000]
++        references[str(k)] = [gt_ref]
++        captions[str(k)] = [pred_caption]
++        k += 1
++        
++    sum_ = 0
++    count_ = 0
++    for k in references:
++        print(k, references[k], captions[k])
++        
++        clair_score, reason = clair(captions[k], references[k], model='chat-gpt')
++        
++        print(clair_score)
++        print('-----------------')
++        sum_ += clair_score
++        count_ += 1
++        
++    avg_score = sum_ / count_
++    
++    print(f'\033[92m CLAIR Score: {avg_score:.3f}\033[0m')
++    
++
++if args.eval_caption and not args.use_clair:
++    print('Evaluating caption quality...')
++    eval_caption_quality(all_gt_references, all_pred_captions)
++    
++if args.use_clair:
++    print('Evaluating caption quality with CLAIR...')
++    eval_caption_quality_with_clair(all_gt_references, all_pred_captions)
++
++##########################################################################
++
++
++##########################################################################
+\ No newline at end of file
+diff --git a/unipixel/eval/eval_seg.py b/unipixel/eval/eval_seg.py
+index bd588bd..411639b 100644
+--- a/unipixel/eval/eval_seg.py
++++ b/unipixel/eval/eval_seg.py
+@@ -15,6 +15,9 @@ from pycocotools import mask as cocomask
+ 
+ NUM_WOEKERS = 128
+ 
++# Ref-YouTube-VOS valid ground-truth masks (the official ones are only scored by the challenge server)
++REF_YTVOS_GT = 'data/ref_youtube_vos/New/valid/Annotations'
++
+ warnings.filterwarnings('ignore', category=RuntimeWarning)
+ 
+ 
+@@ -184,9 +187,16 @@ def eval_queue(q, rank, out_dict, pred_path):
+         gt_masks = np.zeros((vid_len, h, w), dtype=np.uint8)
+         pred_masks = np.zeros((vid_len, h, w), dtype=np.uint8)
+ 
+-        anno_ids = vid['expressions'][exp]['anno_id']
++        anno_ids = vid['expressions'][exp].get('anno_id', [])
+ 
+         for frame_idx, frame_name in enumerate(vid['frames']):
++            if mask_dict is None:
++                # Ref-YouTube-VOS: ground truth is stored like the predictions, <video>/<exp>/<frame>.png
++                gt = cv2.imread(f'{REF_YTVOS_GT}/{vid_name}/{exp}/{frame_name}.png', 0)
++                if gt.shape != (h, w):
++                    # 45 expressions store their ground truth at 720x1280 whatever the frame size
++                    gt = cv2.resize(gt, (w, h), interpolation=cv2.INTER_NEAREST)
++                gt_masks[frame_idx] = gt > 0
+             for anno_id in anno_ids:
+                 mask_rle = mask_dict[str(anno_id)][frame_idx]
+                 if mask_rle:
+@@ -232,11 +242,16 @@ if __name__ == '__main__':
+     elif args.dataset == 'ref_davis17':
+         exp_dict = get_meta_exp('data/ref_davis17/meta_expressions/valid/meta_expressions.json')
+         mask_dict = pickle.load(open('data/ref_davis17/valid/mask_dict.pkl', 'rb'))
++    elif args.dataset == 'ref_youtube_vos':
++        exp_dict = json.load(open('data/ref_youtube_vos/meta_expressions/valid/meta_expressions.json'))['videos']
++        # the valid meta also lists the 305 test videos, only the 202 valid ones (834 expressions) are scored
++        exp_dict = {k: v for k, v in exp_dict.items() if os.path.isdir(f'{REF_YTVOS_GT}/{k}')}
++        mask_dict = None
+     else:
+         raise KeyError(f'unknown dataset: {args.dataset}')
+ 
+     shared_exp_dict = mp.Manager().dict(exp_dict)
+-    shared_mask_dict = mp.Manager().dict(mask_dict)
++    shared_mask_dict = mp.Manager().dict(mask_dict or {})
+     output_dict = mp.Manager().dict()
+ 
+     for vid_name in exp_dict:
+@@ -257,6 +272,10 @@ if __name__ == '__main__':
+     j = [output_dict[x][0] for x in output_dict]
+     f = [output_dict[x][1] for x in output_dict]
+ 
++    # per-expression J and F, to compare prompting variants sample by sample
++    with open(os.path.join(args.pred_path, f'{args.dataset}_per_exp.json'), 'w') as per_exp:
++        json.dump({k: [float(x) for x in v] for k, v in output_dict.items()}, per_exp)
++
+     output_path = os.path.join(args.pred_path, f'{args.dataset}.json')
+     results = {
+         'J': round(100 * float(np.mean(j)), 2),
+diff --git a/unipixel/eval/infer_gcg.py b/unipixel/eval/infer_gcg.py
+new file mode 100644
+index 0000000..d64d85f
+--- /dev/null
++++ b/unipixel/eval/infer_gcg.py
+@@ -0,0 +1,245 @@
++# Copyright (c) 2025 Ye Liu. Licensed under the BSD-3-Clause License.
++
++import argparse
++import json
++import os
++import re
++import shutil
++from collections import defaultdict
++
++import cv2
++import numpy as np
++import torch
++from PIL import Image
++from tqdm import tqdm
++from transformers import AutoConfig
++
++import sys
++sys.path.append("working")  # VideoGLaMM dataset helpers (symlink to the prototype's working/)
++
++from working.util.dataset import ValGCGDataset
++
++from unipixel.dataset.utils import process_vision_info
++from unipixel.model.builder import build_model
++from unipixel.utils.transforms import get_sam2_transform
++
++
++def remove_small_blobs(binary_mask: np.ndarray, min_size: int = 0):
++    if min_size <= 0:
++        return binary_mask
++    dtype = binary_mask.dtype
++    mask = binary_mask.astype(bool)
++    mask = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
++    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
++    filtered = np.zeros_like(mask)
++    for label_idx in range(1, num_labels):
++        area = stats[label_idx, cv2.CC_STAT_AREA]
++        if area >= min_size:
++            filtered[labels == label_idx] = 1
++    return filtered.astype(dtype)
++
++
++def clean_caption(text_output: str):
++    text_output_ = text_output.replace("\n", "").replace("  ", " ")
++    text_output_ = text_output_.split("ASSISTANT: ")[-1]
++    cleaned_str = re.sub(r'<.*?>', '', text_output_)
++    pattern = re.compile(r'<p>(.*?)<\/p>')
++    phrases = pattern.findall(text_output_)
++    phrases = [p.strip() for p in phrases if p.strip()]
++    cleaned_str = cleaned_str.replace('[SEG]', '')
++    cleaned_str = ' '.join(cleaned_str.split()).strip("'").strip()
++    return cleaned_str, phrases
++
++
++def parse_args():
++    parser = argparse.ArgumentParser(description="UniPixel GCG inference")
++    parser.add_argument("--model_path", default="model_zoo/UniPixel-3B")
++    parser.add_argument("--video_dataset_dir", default="data/video_dataset/")
++    parser.add_argument("--vis_save_path", default="vis_output/unipixel_gcg/video_gcg")
++    parser.add_argument("--val_datasets", default="video_gcg||mevis_gcg||vidstg_gcg")
++    parser.add_argument("--device", default="auto")
++    parser.add_argument("--dtype", default="bfloat16")
++    parser.add_argument("--start_idx", type=int, default=0)
++    parser.add_argument("--max_samples", type=int, default=-1)
++    parser.add_argument("--enable_boxes", action="store_true")
++    parser.add_argument("--ddetr_model_path", default="FoundationVision/groma-det-pretrain")
++    parser.add_argument("--proposal_topk", type=int, default=50)
++    parser.add_argument("--proposal_score_threshold", type=float, default=0.5)
++    parser.add_argument("--proposal_score_power", default="1.0,1.0")
++    parser.add_argument("--box_frequency", choices=["once", "per_frame"], default="once")
++    parser.add_argument("--use_box_prompt", action="store_true")
++    parser.add_argument("--max_box_prompts", type=int, default=-1)
++    return parser.parse_args()
++
++
++def images_to_tensor(pil_images):
++    arrays = [np.array(img) for img in pil_images]
++    return torch.from_numpy(np.stack(arrays))
++
++
++def build_messages(pil_images, question):
++    video_payload = [{
++        'type': 'video',
++        'video': pil_images,
++        'min_pixels': 128 * 28 * 28,
++        'max_pixels': 256 * 28 * 28 * max(1, len(pil_images) // 8)
++    }, {
++        'type': 'text',
++        'text': question
++    }]
++    return [{'role': 'user', 'content': video_payload}]
++
++
++def has_valid_predictions(save_dir):
++    if not os.path.isdir(save_dir):
++        return False
++    res_path = os.path.join(save_dir, "res.json")
++    if not os.path.exists(res_path):
++        return False
++    for entry in os.listdir(save_dir):
++        if entry.startswith("pred_masks_"):
++            obj_dir = os.path.join(save_dir, entry)
++            if any(name.endswith(".png") for name in os.listdir(obj_dir)):
++                return True
++    return False
++
++def main():
++    args = parse_args()
++
++    config = None
++    if args.enable_boxes:
++        config = AutoConfig.from_pretrained(args.model_path)
++        config.sparrow_box = True  # SPARROW box prompts
++        config.proposal_topk = args.proposal_topk
++        config.proposal_score_threshold = args.proposal_score_threshold
++        config.proposal_box_frequency = args.box_frequency
++        config.proposal_use_box_prompt = args.use_box_prompt
++        config.proposal_max_box_prompts = None if args.max_box_prompts <= 0 else max(1, args.max_box_prompts)
++        values = [v.strip() for v in args.proposal_score_power.split(',')]
++        values = [float(v) for v in values if v]
++        if len(values) == 1:
++            values *= 2
++        if len(values) >= 2:
++            config.proposal_score_power = (values[0], values[1])
++
++    model, processor = build_model(args.model_path, config=config, device=args.device, dtype=args.dtype)
++    device = next(model.parameters()).device
++    sam2_transform = get_sam2_transform(model.config.sam2_image_size)
++
++    dataset = ValGCGDataset(args.video_dataset_dir, val_datasets=args.val_datasets)
++    save_root = args.vis_save_path
++    os.makedirs(save_root, exist_ok=True)
++
++    total_len = len(dataset)
++    start = max(args.start_idx, 0)
++    end = total_len if args.max_samples < 0 else min(total_len, start + args.max_samples)
++    if start >= total_len:
++        print(f"start_idx {start} exceeds dataset size {total_len}. Nothing to do.")
++        return
++
++
++    for idx in tqdm(range(start, end)):
++        try:
++            sample = dataset[idx]
++            video_name, json_file, pil_images, gt_masks, gt_caption, phrases = sample
++
++            save_dir = os.path.join(save_root, f"{idx:06d}")
++            if has_valid_predictions(save_dir):
++                continue
++            if os.path.isdir(save_dir):
++                shutil.rmtree(save_dir)
++            os.makedirs(save_dir, exist_ok=True)
++
++            frames_tensor = images_to_tensor(pil_images)
++            base_question = ("Could you please give me a detailed description of the video? "
++                             "Please respond with interleaved segmentation masks for the corresponding parts of the answer.")
++
++            def run_prompt(question_text):
++                messages = build_messages(pil_images, question_text)
++                text = processor.apply_chat_template(messages, add_generation_prompt=True)
++                images, videos, kwargs = process_vision_info(messages, return_video_kwargs=True)
++                data = processor(text=[text], images=images, videos=videos, return_tensors='pt', **kwargs)
++                data['frames'] = [sam2_transform(frames_tensor).to(model.sam2.dtype)]
++                data['frame_size'] = [frames_tensor.shape[1:3]]
++
++                output_ids = model.generate(
++                    **data.to(device),
++                    do_sample=False,
++                    temperature=None,
++                    top_k=None,
++                    top_p=None,
++                    repetition_penalty=None,
++                    max_new_tokens=512)
++
++                output_ids = output_ids[0, data.input_ids.size(1):]
++                if len(output_ids) > 0 and output_ids[-1] == processor.tokenizer.eos_token_id:
++                    output_ids = output_ids[:-1]
++                response_text = processor.decode(output_ids, clean_up_tokenization_spaces=False)
++
++                seg_results = list(getattr(model, 'seg', []))
++                box_results = list(getattr(model, 'box', []))
++                if hasattr(model, 'seg'):
++                    model.seg = []
++                if hasattr(model, 'box'):
++                    model.box = []
++                return response_text, seg_results, box_results
++
++            response, seg_results, box_results = run_prompt(base_question)
++            if len(seg_results) == 0:
++                fallback_question = "Please segment all objects and provide a description."
++                response, seg_results, box_results = run_prompt(fallback_question)
++
++            gt_text_cleaned, gt_phrases = clean_caption(gt_caption)
++            pred_text_cleaned, pred_phrases = clean_caption(response)
++
++            pred_masks = defaultdict(list)
++            if len(seg_results) > 0:
++                for obj_idx, mask_tensor in enumerate(seg_results):
++                    mask_np = mask_tensor.squeeze(0).cpu().numpy()
++                    for frame_idx in range(mask_np.shape[0]):
++                        mask_frame = remove_small_blobs(mask_np[frame_idx].astype(np.uint8), min_size=20)
++                        pred_masks[obj_idx].append(mask_frame)
++            if len(pred_masks) == 0:
++                pred_masks[-1] = []
++
++            res_json = {
++                "gt_text": gt_caption,
++                "gt_text_cleaned": gt_text_cleaned,
++                "gt_phrases": gt_phrases,
++                "pred_text": response,
++                "pred_text_cleaned": pred_text_cleaned,
++                "pred_phrases": pred_phrases,
++            }
++            with open(os.path.join(save_dir, "res.json"), "w") as f:
++                json.dump(res_json, f, ensure_ascii=False, indent=2)
++
++            img_dir = os.path.join(save_dir, "img_frames")
++            os.makedirs(img_dir, exist_ok=True)
++            for frame_idx, img in enumerate(pil_images):
++                img_bgr = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
++                cv2.imwrite(os.path.join(img_dir, f"frame_{frame_idx}.jpg"), img_bgr)
++
++            for obj_id, masks in gt_masks.items():
++                obj_dir = os.path.join(save_dir, f"gt_masks_{obj_id}")
++                os.makedirs(obj_dir, exist_ok=True)
++                for frame_idx, mask in enumerate(masks):
++                    mask_path = os.path.join(obj_dir, f"mask_{frame_idx}.png")
++                    cv2.imwrite(mask_path, mask.astype(np.uint8) * 255)
++
++            for obj_id, masks in pred_masks.items():
++                obj_dir = os.path.join(save_dir, f"pred_masks_{obj_id}")
++                os.makedirs(obj_dir, exist_ok=True)
++                for frame_idx, mask in enumerate(masks):
++                    mask_path = os.path.join(obj_dir, f"mask_{frame_idx}.png")
++                    cv2.imwrite(mask_path, mask.astype(np.uint8) * 255)
++
++            with open(os.path.join(save_dir, "response.txt"), "w") as f:
++                f.write(response)
++
++        except Exception as exc:
++            print(f"Error at idx {idx}: {exc}")
++            continue
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/unipixel/eval/infer_grounding.py b/unipixel/eval/infer_grounding.py
+new file mode 100644
+index 0000000..6a1e909
+--- /dev/null
++++ b/unipixel/eval/infer_grounding.py
+@@ -0,0 +1,371 @@
++# Copyright (c) 2025 Ye Liu. Licensed under the BSD-3-Clause License.
++
++import argparse
++import json
++import os
++import re
++from collections import defaultdict
++
++import cv2
++import numpy as np
++import torch
++from PIL import Image
++from nncore.ops import bbox_iou
++from tqdm import tqdm
++from transformers import AutoConfig
++
++import sys
++sys.path.append("working")  # VideoGLaMM dataset helpers (symlink to the prototype's working/)
++
++from working.util.vidstg_dataset import VideoModulatedSTGrounding
++from working.util.hcstvg_dataset import VideoModulatedSTGrounding_HCSTVGv2
++
++from unipixel.dataset.utils import process_vision_info
++from unipixel.model.builder import build_model
++from unipixel.utils.io import load_frames_with_inds
++from unipixel.utils.transforms import get_sam2_transform
++
++IOU_THRESHOLDS = [0.3, 0.5]
++
++
++def summarize_metrics(results, tmp_loc):
++    categories = set(x["qtype"] for x in results.values())
++    metrics = {}
++    counter = {}
++    for category in categories:
++        metrics[category] = {"gt_viou": 0}
++        if tmp_loc:
++            metrics[category].update({"tiou": 0, "viou": 0})
++        for thresh in IOU_THRESHOLDS:
++            if tmp_loc:
++                metrics[category][f"viou@{thresh}"] = 0
++            metrics[category][f"gt_viou@{thresh}"] = 0
++        counter[category] = 0
++
++    for x in results.values():
++        qtype = x["qtype"]
++        if tmp_loc:
++            metrics[qtype]["tiou"] += x.get("tiou", 0)
++            metrics[qtype]["viou"] += x.get("viou", 0)
++        metrics[qtype]["gt_viou"] += x["gt_viou"]
++        for thresh in IOU_THRESHOLDS:
++            if tmp_loc:
++                metrics[qtype][f"viou@{thresh}"] += x.get(f"viou@{thresh}", 0)
++            metrics[qtype][f"gt_viou@{thresh}"] += x[f"gt_viou@{thresh}"]
++        counter[qtype] += 1
++
++    for category in categories:
++        for key in metrics[category]:
++            metrics[category][key] = metrics[category][key] / max(counter[category], 1)
++            print(f"{category} {key}: {metrics[category][key]:.4f}")
++
++    return {"vid_metrics": results}
++
++
++def _calc_tiou(gt_sted, pred_sted, frame_ids):
++    max_start = max(gt_sted[0], pred_sted[0])
++    min_end = min(gt_sted[1], pred_sted[1])
++    min_start = min(gt_sted[0], pred_sted[0])
++    max_end = max(gt_sted[1], pred_sted[1])
++    if min_end <= max_start:
++        tiou = 0
++    else:
++        intersection = min_end - max_start
++        gt_span = gt_sted[1] - gt_sted[0]
++        pred_span = pred_sted[1] - pred_sted[0]
++        union = gt_span + pred_span - intersection
++        tiou = intersection / max(union, 1e-6)
++
++    union_predgt = [fid for fid in frame_ids if min_start <= fid < max_end]
++    inter_predgt = set(fid for fid in frame_ids if max_start <= fid < min_end)
++    return tiou, union_predgt, inter_predgt
++
++
++def remove_small_blobs(binary_mask: np.ndarray, min_size: int = 0):
++    if min_size <= 0:
++        return binary_mask
++    dtype = binary_mask.dtype
++    mask = binary_mask.astype(bool)
++    mask = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN,
++                            kernel=np.ones((3, 3), np.uint8))
++    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
++    filtered = np.zeros_like(mask)
++    for label_idx in range(1, num_labels):
++        area = stats[label_idx, cv2.CC_STAT_AREA]
++        if area >= min_size:
++            filtered[labels == label_idx] = 1
++    return filtered.astype(dtype)
++
++
++def build_dataset(args, base_video_dataset_dir):
++    if args.dataset_name == "vidstg":
++        vid_dir = os.path.join(base_video_dataset_dir, "vidstg/video")
++        ann_dir = os.path.join(base_video_dataset_dir, "processed/vidstg/vidstg_annotations")
++        ann_file = os.path.join(ann_dir, f"{args.split}.json")
++        transforms = None
++        dataset = VideoModulatedSTGrounding(
++            vid_folder=vid_dir,
++            ann_file=ann_file,
++            transforms=transforms,
++            is_train=False,
++            video_max_len=args.max_frames,
++            video_max_len_train=args.max_frames,
++            fps=args.sample_fps,
++            tmp_crop=False,
++            tmp_loc=args.tmp_loc,
++        )
++        # older preprocessed annotations lack the (metadata-only) target categories: take them from *_all_objects.json
++        if 'obj_categories' not in dataset.annotations:
++            all_objects = json.load(open(ann_file.replace('.json', '_all_objects.json')))
++            dataset.annotations['obj_categories'] = {k: v['objects'] for k, v in all_objects.items()}
++    elif args.dataset_name == "hcstvg":
++        vid_folder = os.path.join(base_video_dataset_dir, 'hcstvg', "Video")
++        ann_dir = os.path.join(base_video_dataset_dir, 'processed/hcstvg/hcstvg_annotations')
++        if args.split == "val":
++            ann_file = os.path.join(ann_dir, "val_v2_proc.json")
++        else:
++            ann_file = os.path.join(ann_dir, "train_v2_proc.json")
++        transforms = None
++        dataset = VideoModulatedSTGrounding_HCSTVGv2(
++            vid_folder=vid_folder,
++            ann_file=ann_file,
++            transforms=transforms,
++            is_train=False,
++            video_max_len=args.max_frames,
++            video_max_len_train=args.max_frames,
++            fps=args.sample_fps,
++            tmp_crop=False,
++            tmp_loc=args.tmp_loc,
++        )
++    else:
++        raise ValueError(f"Invalid dataset name: {args.dataset_name}")
++    return dataset
++
++
++def parse_args():
++    parser = argparse.ArgumentParser(description="UniPixel grounding inference")
++    parser.add_argument("--model_path", required=True)
++    parser.add_argument("--dataset_name", choices=["vidstg", "hcstvg"], default="vidstg")
++    parser.add_argument("--split", default="test")
++    parser.add_argument("--video_dataset_dir", required=True)
++    parser.add_argument("--vis_save_path", default="./vis_output/unipixel_grounding")
++    parser.add_argument("--device", default="auto")
++    parser.add_argument("--dtype", default="bfloat16")
++    parser.add_argument("--sample_fps", type=float, default=1.0)
++    parser.add_argument("--max_frames", type=int, default=40)
++    parser.add_argument("--tmp_loc", action="store_true")
++    parser.add_argument("--enable_boxes", action="store_true")
++    parser.add_argument("--ddetr_model_path", default="FoundationVision/groma-det-pretrain")
++    parser.add_argument("--proposal_topk", type=int, default=50)
++    parser.add_argument("--proposal_score_threshold", type=float, default=0.5)
++    parser.add_argument("--proposal_score_power", default="1.0,1.0")
++    parser.add_argument("--box_frequency", choices=["once", "per_frame"], default="per_frame")
++    parser.add_argument("--use_box_prompt", action="store_true")
++    parser.add_argument("--max_box_prompts", type=int, default=-1)
++    parser.add_argument("--reuse", action="store_true", help="re-score samples saved in vis_save_path by an earlier run")
++    parser.add_argument("--seg_prompt_frames", type=int, help="prompt <seg> on this many evenly spaced frames")
++    parser.add_argument("--stride", type=int, default=1, help="run every n-th sample only (quick probes)")
++    return parser.parse_args()
++
++
++def prepare_prompt(caption, qtype):
++    if qtype == "interrogative":
++        return f"{caption} Please respond with segmentation masks."
++    return f"Can you segment {caption} in this video?"
++
++
++def mask_to_box(mask):
++    mask = mask.astype(np.uint8)
++    if mask.sum() == 0:
++        return None
++    ys, xs = np.where(mask > 0)
++    x0, y0 = xs.min(), ys.min()
++    x1, y1 = xs.max(), ys.max()
++    return np.array([x0, y0, x1, y1], dtype=np.float32)
++
++
++def main():
++    args = parse_args()
++
++    config = None
++    if args.enable_boxes:
++        config = AutoConfig.from_pretrained(args.model_path)
++        config.sparrow_box = True  # SPARROW box prompts
++        config.proposal_topk = args.proposal_topk
++        config.proposal_score_threshold = args.proposal_score_threshold
++        config.proposal_box_frequency = args.box_frequency
++        config.proposal_use_box_prompt = args.use_box_prompt
++        config.proposal_max_box_prompts = None if args.max_box_prompts <= 0 else max(1, args.max_box_prompts)
++        values = [v.strip() for v in args.proposal_score_power.split(',')]
++        values = [float(v) for v in values if v]
++        if len(values) == 1:
++            values *= 2
++        if len(values) >= 2:
++            config.proposal_score_power = (values[0], values[1])
++
++    model, processor = build_model(args.model_path, config=config, device=args.device, dtype=args.dtype)
++    if args.seg_prompt_frames:
++        model.config.seg_prompt_frames = args.seg_prompt_frames
++    device = next(model.parameters()).device
++    sam2_transform = get_sam2_transform(model.config.sam2_image_size)
++
++    dataset = build_dataset(args, args.video_dataset_dir)
++    vid_metrics = {}
++
++    save_root = os.path.join(args.vis_save_path, args.dataset_name)
++    os.makedirs(save_root, exist_ok=True)
++
++    with torch.no_grad():
++        for idx in tqdm(range(0, len(dataset), args.stride)):
++            save_dir = os.path.join(save_root, f"{idx:06d}")
++            os.makedirs(save_dir, exist_ok=True)
++            try:
++                vid_path, _, targets, tmp_target = dataset[idx]
++                frame_ids = tmp_target["frame_ids"]
++                # model.box holds SPARROW's frame-0 box prompts, not per-frame boxes: those come from the masks
++                pred_boxes_per_frame = [None for _ in range(len(frame_ids))]
++                saved_mask_paths = []
++                response_file = os.path.join(save_dir, "response.txt")
++                if args.reuse and os.path.exists(response_file):
++                    # re-score the response and masks saved by an earlier run
++                    response = open(response_file).read()
++                    for t in range(len(frame_ids)):
++                        mask = cv2.imread(os.path.join(save_dir, f"mask_{t:04d}.png"), cv2.IMREAD_GRAYSCALE)
++                        if mask is not None:
++                            pred_boxes_per_frame[t] = mask_to_box(mask > 127)
++                else:  # run the model
++                    frames_tensor, frame_images, _ = load_frames_with_inds(
++                        vid_path,
++                        frame_ids,
++                        sample_frames=len(frame_ids),
++                        sample_type='uniform',
++                        sample_for_llm_only=False)
++                    if isinstance(frame_images[0], np.ndarray):
++                        video_images = [Image.fromarray(img) for img in frame_images]
++                    else:
++                        video_images = frame_images
++
++                    question = prepare_prompt(tmp_target["caption"], tmp_target["qtype"])
++                    messages = [{
++                        'role': 'user',
++                        'content': [{
++                            'type': 'video',
++                            'video': video_images,
++                            'min_pixels': 128 * 28 * 28,
++                            'max_pixels': 256 * 28 * 28 * max(1, len(video_images) // 8)
++                        }, {
++                            'type': 'text',
++                            'text': question
++                        }]
++                    }]
++
++                    text = processor.apply_chat_template(messages, add_generation_prompt=True)
++                    images, videos, kwargs = process_vision_info(messages, return_video_kwargs=True)
++                    data = processor(text=[text], images=images, videos=videos, return_tensors='pt', **kwargs)
++                    data['frames'] = [sam2_transform(frames_tensor).to(model.sam2.dtype)]
++                    data['frame_size'] = [frames_tensor.shape[1:3]]
++
++                    output_ids = model.generate(
++                        **data.to(device),
++                        do_sample=False,
++                        temperature=None,
++                        top_k=None,
++                        top_p=None,
++                        repetition_penalty=None,
++                        max_new_tokens=512)
++
++                    output_ids = output_ids[0, data.input_ids.size(1):]
++                    if len(output_ids) > 0 and output_ids[-1] == processor.tokenizer.eos_token_id:
++                        output_ids = output_ids[:-1]
++                    response = processor.decode(output_ids, clean_up_tokenization_spaces=False)
++
++                    if len(model.seg) > 0:
++                        mask_tensor = model.seg[0].squeeze(0).cpu().numpy()
++                        for t in range(min(mask_tensor.shape[0], len(pred_boxes_per_frame))):
++                            mask = mask_tensor[t].astype(np.uint8)
++                            mask = remove_small_blobs(mask, min_size=20)
++                            if pred_boxes_per_frame[t] is None:
++                                box = mask_to_box(mask)
++                                if box is not None:
++                                    pred_boxes_per_frame[t] = box
++                            mask_path = os.path.join(save_dir, f"mask_{t:04d}.png")
++                            cv2.imwrite(mask_path, mask * 255)
++                            saved_mask_paths.append(mask_path)
++
++                    if hasattr(model, 'seg'):
++                        model.seg = []
++                    if hasattr(model, 'box'):
++                        model.box = []
++
++                frame_range = list(range(len(frame_ids)))
++                gt_inter_idx = tmp_target["inter_idx"]
++                if gt_inter_idx[0] >= 0:
++                    inter_frames = list(range(gt_inter_idx[0], gt_inter_idx[1] + 1))
++                else:
++                    inter_frames = frame_range
++
++                curr_video_metrics = {"qtype": tmp_target["qtype"], "img_metrics": {}}
++
++                if args.tmp_loc:
++                    match = re.search(r"frames?:\((\d+),\s*(\d+)\)", response)
++                    if match:
++                        pred_sted = (int(match.group(1)), int(match.group(2)))
++                    else:
++                        pred_sted = (0, len(frame_range) - 1)
++                    gt_sted = (gt_inter_idx[0], gt_inter_idx[1])
++                    tiou, union_predgt, inter_predgt = _calc_tiou(gt_sted, pred_sted, frame_range)
++                    curr_video_metrics["tiou"] = tiou
++                    curr_video_metrics["viou"] = 0
++                else:
++                    union_predgt = frame_range
++                    inter_predgt = frame_range
++
++                gt_viou = 0
++                viou = 0
++                for frame_idx in inter_frames:
++                    gt_boxes = targets[frame_idx]["boxes"]
++                    pred_box = pred_boxes_per_frame[frame_idx]
++                    if pred_box is None or gt_boxes.numel() == 0:
++                        iou = 0.0
++                    else:
++                        pred_tensor = torch.tensor(pred_box, dtype=torch.float32).unsqueeze(0)
++                        iou = bbox_iou(pred_tensor, gt_boxes.to(pred_tensor.device))[0, 0].item()
++                    curr_video_metrics["img_metrics"][frame_idx] = {
++                        "iou": iou,
++                        "pred_box": pred_box.tolist() if isinstance(pred_box, np.ndarray) else None,
++                        "gt_box": gt_boxes[0].tolist() if gt_boxes.numel() else None,
++                    }
++                    if args.tmp_loc and frame_idx in inter_predgt:
++                        viou += iou
++                    gt_viou += iou
++
++                if args.tmp_loc:
++                    viou = viou / max(len(union_predgt), 1)
++                    curr_video_metrics["viou"] = viou
++                    for thresh in IOU_THRESHOLDS:
++                        curr_video_metrics[f"viou@{thresh}"] = float(viou > thresh)
++
++                gt_viou = gt_viou / max(len(inter_frames), 1)
++                curr_video_metrics["gt_viou"] = gt_viou
++                for thresh in IOU_THRESHOLDS:
++                    curr_video_metrics[f"gt_viou@{thresh}"] = float(gt_viou > thresh)
++
++                vid_metrics[idx] = curr_video_metrics
++                torch.save(curr_video_metrics, os.path.join(save_dir, "metrics.pt"))
++
++                with open(os.path.join(save_dir, "response.txt"), "w") as f:
++                    f.write(response)
++                if saved_mask_paths:
++                    with open(os.path.join(save_dir, "masks.txt"), "w") as f:
++                        for path in saved_mask_paths:
++                            f.write(path + "\n")
++
++            except Exception as exc:
++                print(f"Error at idx {idx}: {exc}")
++                continue
++
++    summarize_metrics(vid_metrics, tmp_loc=args.tmp_loc)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/unipixel/eval/infer_seg.py b/unipixel/eval/infer_seg.py
+index 4f2e881..a5afcac 100644
+--- a/unipixel/eval/infer_seg.py
++++ b/unipixel/eval/infer_seg.py
+@@ -12,10 +12,12 @@ import torch
+ from nncore.ops import bbox_iou
+ from PIL import Image
+ from torch.utils.data import DataLoader, Dataset
++from torchvision.ops import box_iou
+ 
+ from unipixel.dataset.hybrid import DATASETS
+ from unipixel.dataset.utils import process_masks, process_vision_info
+ from unipixel.model.builder import build_model
++from unipixel.model.sparrow import DDETRProposer, mask_to_box, resize_for_proposer
+ from unipixel.utils.io import load_frames
+ from unipixel.utils.transforms import get_sam2_transform
+ from unipixel.utils.visualizer import Visualizer, random_color
+@@ -159,6 +161,21 @@ def parse_args():
+     parser.add_argument('--verbose', action='store_true')
+     parser.add_argument('--dump', type=int, default=-1)
+     parser.add_argument('--dump_thr', type=float, default=-1)
++    # SPARROW box prompts: 'model' uses the filtration head of a SPARROW checkpoint, 'gt' and 'ddetr_oracle' are
++    # oracle probes that need first-frame ground truth, 'none' prompts with <seg> only
++    parser.add_argument('--box_source', choices=['none', 'model', 'gt', 'ddetr_oracle'], default='none')
++    parser.add_argument('--box_mode', choices=['joint', 'sequential', 'box_only'])
++    parser.add_argument('--box_multimask', action='store_true')
++    parser.add_argument('--sam2_ckpt')
++    parser.add_argument('--box_select', action='store_true')
++    parser.add_argument('--box_merge', choices=['instances', 'union'])
++    parser.add_argument('--box_score_thr', type=float)
++    parser.add_argument('--box_fallback', choices=['seg', 'top1'])
++    parser.add_argument('--box_gate', type=float, help='keep boxes with this IoU to the <seg>-only first-frame mask')
++    parser.add_argument('--box_unique', type=int, help='1: no box prompt when several boxes pass the score threshold')
++    parser.add_argument('--seg_prompt_frames', type=int, help='prompt <seg> on this many evenly spaced frames (1: frame 0 only)')
++    parser.add_argument('--ddetr_path', default='model_zoo/ddetr_sam2')
++    parser.add_argument('--box_log', help='save the filtration head outputs and first-frame ground truth of every sample')
+     args = parser.parse_args()
+     return args
+ 
+@@ -169,8 +186,33 @@ if __name__ == '__main__':
+     model, processor = build_model(args.model_path, image_size=args.image_size, device=args.device, dtype=args.dtype)
+     device = next(model.parameters()).device
+ 
++    if args.sam2_ckpt:
++        # box-path sanity probe: e.g. the stock SAM2.1 weights with --box_mode box_only and its single-mask output
++        keys = model.sam2.load_state_dict(torch.load(args.sam2_ckpt, map_location='cpu')['model'], strict=False)
++        print(f'Loaded {args.sam2_ckpt}: {len(keys.missing_keys)} missing, {len(keys.unexpected_keys)} unexpected')
++        model.sam2.box_multimask = False
++
+     sam2_transform = get_sam2_transform(model.config.sam2_image_size)
+ 
++    model.config.sparrow_box = args.box_source == 'model'
++    if args.box_mode is not None:
++        model.config.box_mode = args.box_mode
++    if args.box_select:
++        model.sam2.box_select = True
++    if args.box_multimask:
++        model.sam2.box_multimask = True
++    for key in ('box_merge', 'box_score_thr', 'box_fallback', 'box_gate', 'box_unique', 'seg_prompt_frames'):
++        if getattr(args, key) is not None:
++            setattr(model.config, key, getattr(args, key))
++    proposer = DDETRProposer.from_pretrained(args.ddetr_path).to(device) if args.box_source == 'ddetr_oracle' else None
++    oracle_ious, num_box_prompts = [], 0
++
++    box_log, box_calls = [], []
++    if args.box_log:
++        # scores and refined boxes of all frame-0 proposals for every <seg>, to tune the box selection offline
++        model.filter_head.register_forward_hook(lambda m, inputs, out: box_calls.append(
++            (out[0][0].float().sigmoid().cpu(), out[1][0].float().cpu(), inputs[1]['boxes'].float().cpu())))
++
+     annos = DATASETS.get(args.dataset).load_annos(split=args.split)
+     annos = [annos[i::args.chunk] for i in range(args.chunk)][args.index]
+ 
+@@ -186,9 +228,24 @@ if __name__ == '__main__':
+         data = data.to(device)
+         data['frames'] = [data['frames'][0].to(model.sam2.dtype)]
+ 
++        sparrow_boxes = None
++        if args.box_source in ('gt', 'ddetr_oracle'):
++            # box prompt for the (single) <seg> of this sample, derived from the first-frame ground truth
++            boxes, gt_box = None, mask_to_box(process_masks(sample, frame_size, [0])[0][0])
++            if gt_box is not None and args.box_source == 'gt':
++                boxes = gt_box[None]
++            elif gt_box is not None:
++                prop = proposer(resize_for_proposer(data["frames"][0][:1].to(device)))[0]
++                cand = prop['boxes'].cpu() * torch.Tensor([frame_size[1], frame_size[0]] * 2)
++                ious = box_iou(cand, gt_box[None])[:, 0]
++                oracle_ious.append(ious.max().item())
++                boxes = cand[ious.argmax(), None]
++            sparrow_boxes = [[boxes]]
++
+         try:
+             output_ids = model.generate(
+                 **data,
++                sparrow_boxes=sparrow_boxes,
+                 do_sample=False,
+                 temperature=None,
+                 top_k=None,
+@@ -221,6 +278,18 @@ if __name__ == '__main__':
+ 
+         assert model.seg[0].size(0) == 1
+         assert model.seg[0].size(1) == frames.size(0) == len(anno['frames'])
++        num_box_prompts += int(len(getattr(model, 'box', [])) > 0 and model.box[0] is not None)
++
++        if args.box_log and len(box_calls) > 0:
++            gt_box = mask_to_box(process_masks(sample, frame_size, [0])[0][0])
++            h, w = frame_size
++            box_log.append(dict(
++                name=f"{anno.get('vid', i)}/{sample.get('qid', 0)}",
++                prob=box_calls[0][0],
++                refined=box_calls[0][1],
++                proposals=box_calls[0][2],
++                gt=None if gt_box is None else gt_box / torch.Tensor([w, h, w, h])))
++        box_calls.clear()
+ 
+         if any(
+                 key in args.dataset
+@@ -321,6 +390,17 @@ if __name__ == '__main__':
+             # 2: jpg video with masks
+             img.save(nncore.join(args.vis_pred_path, f'{name}{jf_str}.jpg'))
+ 
++    if args.box_source != 'none':
++        print(f'Box prompts (rank {args.index}/{args.chunk}): {num_box_prompts} of {len(dataset)} samples')
++
++    if args.box_log:
++        torch.save(box_log, args.box_log)
++
++    if len(oracle_ious) > 0:
++        ious = torch.Tensor(oracle_ious)
++        print(f'Proposer oracle (rank {args.index}/{args.chunk}): n={len(ious)} best IoU={ious.mean():.4f} '
++              f'R@0.5={(ious >= 0.5).float().mean():.4f} R@0.75={(ious >= 0.75).float().mean():.4f}')
++
+     if len(failed) > 0:
+         print(f'Number of failed samples (rank {args.index}/{args.chunk}): {len(failed)}')
+         nncore.dump(failed, nncore.join(args.seg_pred_path, f'failed_{args.index}.json'))
+diff --git a/unipixel/model/ddetr_transformer.py b/unipixel/model/ddetr_transformer.py
+new file mode 100644
+index 0000000..0b7c187
+--- /dev/null
++++ b/unipixel/model/ddetr_transformer.py
+@@ -0,0 +1,803 @@
++# Deformable-DETR head of SPARROW's class-agnostic proposer (copied from SPARROW/sparrow/model/ddetr_transformer.py, adapted from Groma; mmcv import replaced).
++import math
++import copy
++import torch
++import torch.nn as nn
++from torch.nn import functional as F
++from torch.nn.init import xavier_uniform_, constant_, normal_
++from transformers.models.deformable_detr.modeling_deformable_detr import (
++    DeformableDetrPreTrainedModel,
++    DeformableDetrConfig,
++    DeformableDetrEncoder,
++    DeformableDetrDecoder,
++    DeformableDetrDecoderLayer,
++    DeformableDetrMLPPredictionHead,
++    DeformableDetrModelOutput,
++    DeformableDetrHungarianMatcher,
++    DeformableDetrLoss,
++    DeformableDetrObjectDetectionOutput,
++    DeformableDetrDecoderOutput,
++    DeformableDetrMultiscaleDeformableAttention,
++    build_position_encoding,
++    generalized_box_iou,
++    _get_clones,
++    inverse_sigmoid
++)
++from transformers.pytorch_utils import meshgrid
++from transformers.file_utils import requires_backends
++from transformers.image_transforms import center_to_corners_format
++from scipy.optimize import linear_sum_assignment
++from torchvision.ops import box_iou as bbox_overlaps  # was mmcv.ops.bbox; importing mmcv forces the spawn start method
++
++
++class ZeroShotClassifier(nn.Module):
++    def __init__(
++        self,
++        zs_weight_path: str,
++        input_size: int = 512,
++        norm_weight: bool = True,
++        bias: float = 0.0,
++        norm_temperature: float = 50.0
++    ):
++        super().__init__()
++        zs_weight = torch.load(zs_weight_path).T
++        zs_weight_dim, num_classes = zs_weight.shape
++        zs_weight = F.normalize(zs_weight, p=2, dim=0) if norm_weight else zs_weight
++
++        self.norm_weight = norm_weight
++        self.norm_temperature = norm_temperature
++        self.linear = nn.Linear(input_size, zs_weight_dim)
++        self.zs_weight = nn.Embedding.from_pretrained(zs_weight, freeze=True)
++        self.bias = nn.Parameter(torch.ones(num_classes) * bias)
++
++    def forward(self, x):
++        x = self.linear(x)
++        if self.norm_weight:
++            x = self.norm_temperature * F.normalize(x, p=2, dim=1)
++        x = x @ self.zs_weight.weight + self.bias
++        return x
++
++
++class DeformableDetrDecoderX(DeformableDetrDecoder):
++    def __init__(self, config: DeformableDetrConfig):
++        super().__init__(config)
++
++        self.dropout = config.dropout
++        self.layers = nn.ModuleList([DeformableDetrDecoderLayer(config) for _ in range(config.decoder_layers)])
++        self.gradient_checkpointing = False
++
++        # hack implementation for iterative bounding box refinement and two-stage Deformable DETR
++        self.bbox_embed = None
++        self.class_embed_enc = None
++        self.class_embed_coco = None
++        self.class_embed_sa1b = None
++
++        # Initialize weights and apply final processing
++        self.post_init()
++
++    def forward(
++        self,
++        inputs_embeds=None,
++        encoder_hidden_states=None,
++        encoder_attention_mask=None,
++        position_embeddings=None,
++        reference_points=None,
++        spatial_shapes=None,
++        level_start_index=None,
++        valid_ratios=None,
++        output_attentions=None,
++        output_hidden_states=None,
++        return_dict=None,
++    ):
++        output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
++        output_hidden_states = (
++            output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
++        )
++        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
++
++        if inputs_embeds is not None:
++            hidden_states = inputs_embeds
++
++        # decoder layers
++        all_hidden_states = () if output_hidden_states else None
++        all_self_attns = () if output_attentions else None
++        all_cross_attentions = () if (output_attentions and encoder_hidden_states is not None) else None
++        intermediate = ()
++        intermediate_reference_points = ()
++
++        for idx, decoder_layer in enumerate(self.layers):
++            if reference_points.shape[-1] == 4:
++                reference_points_input = (
++                        reference_points[:, :, None] * torch.cat([valid_ratios, valid_ratios], -1)[:, None]
++                )
++            else:
++                if reference_points.shape[-1] != 2:
++                    raise ValueError("Reference points' last dimension must be of size 2")
++                reference_points_input = reference_points[:, :, None] * valid_ratios[:, None]
++
++            if output_hidden_states:
++                all_hidden_states += (hidden_states,)
++
++            if self.gradient_checkpointing and self.training:
++
++                def create_custom_forward(module):
++                    def custom_forward(*inputs):
++                        return module(*inputs, output_attentions)
++
++                    return custom_forward
++
++                layer_outputs = torch.utils.checkpoint.checkpoint(
++                    create_custom_forward(decoder_layer),
++                    hidden_states,
++                    encoder_hidden_states,
++                    encoder_attention_mask,
++                    None,
++                )
++            else:
++                layer_outputs = decoder_layer(
++                    hidden_states,
++                    position_embeddings=position_embeddings,
++                    encoder_hidden_states=encoder_hidden_states,
++                    reference_points=reference_points_input,
++                    spatial_shapes=spatial_shapes,
++                    level_start_index=level_start_index,
++                    encoder_attention_mask=encoder_attention_mask,
++                    output_attentions=output_attentions,
++                )
++
++            hidden_states = layer_outputs[0]
++
++            # hack implementation for iterative bounding box refinement
++            if self.bbox_embed is not None:
++                tmp = self.bbox_embed[idx](hidden_states)
++                if reference_points.shape[-1] == 4:
++                    new_reference_points = tmp + inverse_sigmoid(reference_points)
++                    new_reference_points = new_reference_points.sigmoid()
++                else:
++                    if reference_points.shape[-1] != 2:
++                        raise ValueError(
++                            f"Reference points' last dimension must be of size 2, but is {reference_points.shape[-1]}"
++                        )
++                    new_reference_points = tmp
++                    new_reference_points[..., :2] = tmp[..., :2] + inverse_sigmoid(reference_points)
++                    new_reference_points = new_reference_points.sigmoid()
++                # reference_points = new_reference_points.detach()
++
++            intermediate += (hidden_states,)
++            intermediate_reference_points += (new_reference_points,)
++
++            if output_attentions:
++                all_self_attns += (layer_outputs[1],)
++
++                if encoder_hidden_states is not None:
++                    all_cross_attentions += (layer_outputs[2],)
++
++        # Keep batch_size as first dimension
++        intermediate = torch.stack(intermediate, dim=1)
++        intermediate_reference_points = torch.stack(intermediate_reference_points, dim=1)
++
++        # add hidden states from the last decoder layer
++        if output_hidden_states:
++            all_hidden_states += (hidden_states,)
++
++        if not return_dict:
++            return tuple(
++                v
++                for v in [
++                    hidden_states,
++                    intermediate,
++                    intermediate_reference_points,
++                    all_hidden_states,
++                    all_self_attns,
++                    all_cross_attentions,
++                ]
++                if v is not None
++            )
++        return DeformableDetrDecoderOutput(
++            last_hidden_state=hidden_states,
++            intermediate_hidden_states=intermediate,
++            intermediate_reference_points=intermediate_reference_points,
++            hidden_states=all_hidden_states,
++            attentions=all_self_attns,
++            cross_attentions=all_cross_attentions,
++        )
++
++
++class BoxOnlyHungarianMatcher(nn.Module):
++    def __init__(self, bbox_cost: float = 1, giou_cost: float = 1):
++        super().__init__()
++        requires_backends(self, ["scipy"])
++
++        self.bbox_cost = bbox_cost
++        self.giou_cost = giou_cost
++        if bbox_cost == 0 and giou_cost == 0:
++            raise ValueError("All costs of the Matcher can't be 0")
++
++    @torch.no_grad()
++    def forward(self, pred_boxes, gt_boxes):
++        batch_size, num_queries = pred_boxes.shape[:2]
++
++        # We flatten to compute the cost matrices in a batch
++        pred_boxes = pred_boxes.flatten(0, 1)  # [batch_size * num_queries, 4]
++
++        # Also concat the target labels and boxes
++        target_boxes = torch.cat(gt_boxes)
++
++        # Compute the L1 cost between boxes
++        bbox_cost = torch.cdist(pred_boxes, target_boxes, p=1)
++
++        # Compute the giou cost between boxes
++        giou_cost = -generalized_box_iou(center_to_corners_format(pred_boxes), center_to_corners_format(target_boxes))
++
++        # Final cost matrix
++        cost_matrix = self.bbox_cost * bbox_cost + self.giou_cost * giou_cost
++        cost_matrix = cost_matrix.view(batch_size, num_queries, -1).cpu()
++
++        sizes = [len(v) for v in gt_boxes]
++        indices = [linear_sum_assignment(c[i]) for i, c in enumerate(cost_matrix.split(sizes, -1))]
++        return [(torch.as_tensor(i, dtype=torch.int64), torch.as_tensor(j, dtype=torch.int64)) for i, j in indices]
++
++
++class DeformableDetrLossX(DeformableDetrLoss):
++    def forward(self, outputs, targets):
++        """
++        This performs the loss computation.
++
++        Args:
++             outputs (`dict`, *optional*):
++                Dictionary of tensors, see the output specification of the model for the format.
++             targets (`List[dict]`, *optional*):
++                List of dicts, such that `len(targets) == batch_size`. The expected keys in each dict depends on the
++                losses applied, see each loss' doc.
++        """
++        outputs_without_aux = {k: v for k, v in outputs.items() if k != "auxiliary_outputs"}
++
++        # Retrieve the matching between the outputs of the last layer and the targets
++        indices = self.matcher(outputs_without_aux, targets)
++
++        # Compute the average number of target boxes accross all nodes, for normalization purposes
++        num_boxes = sum(len(t["class_labels"]) for t in targets)
++        num_boxes = torch.as_tensor([num_boxes], dtype=torch.float, device=next(iter(outputs.values())).device)
++        # (Niels): comment out function below, distributed training to be added
++        # if is_dist_avail_and_initialized():
++        # torch.distributed.all_reduce(num_boxes)
++        # (Niels) in original implementation, num_boxes is divided by get_world_size()
++        num_boxes = torch.clamp(num_boxes, min=1).item()
++
++        # Compute all the requested losses
++        losses = {}
++        for loss in self.losses:
++            losses.update(self.get_loss(loss, outputs, targets, indices, num_boxes))
++
++        # In case of auxiliary losses, we repeat this process with the output of each intermediate layer.
++        if "auxiliary_outputs" in outputs:
++            for i, auxiliary_outputs in enumerate(outputs["auxiliary_outputs"]):
++                indices = self.matcher(auxiliary_outputs, targets)
++                for loss in self.losses:
++                    l_dict = self.get_loss(loss, auxiliary_outputs, targets, indices, num_boxes)
++                    l_dict = {k + f"_{i}": v for k, v in l_dict.items()}
++                    losses.update(l_dict)
++
++        if "enc_outputs" in outputs:
++            enc_outputs = outputs["enc_outputs"]
++            bin_targets = copy.deepcopy(targets)
++            for bt in bin_targets:
++                bt["class_labels"] = torch.zeros_like(bt["class_labels"])
++            indices = self.matcher(enc_outputs, bin_targets)
++
++            for loss in self.losses:
++                l_dict = self.get_loss(loss, enc_outputs, bin_targets, indices, num_boxes)
++                l_dict = {k + "_enc": v for k, v in l_dict.items()}
++                losses.update(l_dict)
++
++        return losses
++
++
++class DeformableDetrTransformer(DeformableDetrPreTrainedModel):
++    def __init__(self, config: DeformableDetrConfig, zs_weight_path=None):
++        super().__init__(config)
++
++        self.encoder = DeformableDetrEncoder(config)
++        self.decoder = DeformableDetrDecoderX(config)
++
++        self.position_encoding = build_position_encoding(config)
++        self.level_embed = nn.Parameter(torch.Tensor(config.num_feature_levels, config.d_model))
++
++        if not config.two_stage:
++            self.query_position_embeddings = nn.Embedding(config.num_queries, config.d_model * 2)
++        else:
++            self.query_position_embeddings = nn.Embedding(config.num_queries, config.d_model)
++
++        if config.two_stage:
++            self.enc_output = nn.Linear(config.d_model, config.d_model)
++            self.enc_output_norm = nn.LayerNorm(config.d_model)
++            self.pos_trans = nn.Linear(config.d_model * 2, config.d_model * 2)
++            self.pos_trans_norm = nn.LayerNorm(config.d_model * 2)
++        else:
++            self.reference_points = nn.Linear(config.d_model, 2)
++
++        self._reset_parameters()
++
++        # Detection heads on top
++        prior_prob = 0.01
++        bias_value = -math.log((1 - prior_prob) / prior_prob)
++
++        self.class_embed_enc = nn.Linear(config.d_model, config.num_labels)
++        self.class_embed_coco = nn.Linear(config.d_model, config.num_labels)
++        self.class_embed_sa1b = nn.Linear(config.d_model, config.num_labels)
++        self.class_embed_enc.bias.data = torch.ones(config.num_labels, device=self.device) * bias_value
++        self.class_embed_coco.bias.data = torch.ones(config.num_labels, device=self.device) * bias_value
++        self.class_embed_sa1b.bias.data = torch.ones(config.num_labels, device=self.device) * bias_value
++
++        self.bbox_embed = DeformableDetrMLPPredictionHead(
++            input_dim=config.d_model, hidden_dim=256, output_dim=4, num_layers=3
++        )
++        nn.init.constant_(self.bbox_embed.layers[-1].weight.data, 0)
++        nn.init.constant_(self.bbox_embed.layers[-1].bias.data, 0)
++
++        # if two-stage, the last class_embed and bbox_embed is for region proposal generation
++        # num_pred = (config.decoder_layers + 1) if config.two_stage else config.decoder_layers
++        num_pred = config.decoder_layers
++        if config.with_box_refine:
++            self.class_embed_coco = _get_clones(self.class_embed_coco, num_pred)
++            self.class_embed_sa1b = _get_clones(self.class_embed_sa1b, num_pred)
++            self.bbox_embed = _get_clones(self.bbox_embed, num_pred + 1)
++            nn.init.constant_(self.bbox_embed[0].layers[-1].bias.data[2:], -2.0)
++            # hack implementation for iterative bounding box refinement
++            self.decoder.bbox_embed = self.bbox_embed
++        else:
++            nn.init.constant_(self.bbox_embed.layers[-1].bias.data[2:], -2.0)
++            self.class_embed_coco = nn.ModuleList([self.class_embed_coco for _ in range(num_pred)])
++            self.class_embed_sa1b = nn.ModuleList([self.class_embed_sa1b for _ in range(num_pred)])
++            self.bbox_embed = nn.ModuleList([self.bbox_embed for _ in range(num_pred)])
++            self.decoder.bbox_embed = None
++        if config.two_stage:
++            # hack implementation for two-stage
++            self.decoder.class_embed_enc = self.class_embed_enc
++            self.decoder.class_embed_coco = self.class_embed_coco
++            self.decoder.class_embed_sa1b = self.class_embed_sa1b
++            for box_embed in self.bbox_embed:
++                nn.init.constant_(box_embed.layers[-1].bias.data[2:], 0.0)
++
++    def _reset_parameters(self):
++        for p in self.parameters():
++            if p.dim() > 1:
++                nn.init.xavier_uniform_(p)
++        for m in self.modules():
++            if isinstance(m, DeformableDetrMultiscaleDeformableAttention):
++                m._reset_parameters()
++        if not self.config.two_stage:
++            xavier_uniform_(self.reference_points.weight.data, gain=1.0)
++            constant_(self.reference_points.bias.data, 0.)
++        normal_(self.level_embed)
++
++    def get_valid_ratio(self, mask):
++        """Get the valid ratio of all feature maps."""
++        _, height, width = mask.shape
++        valid_height = torch.sum(mask[:, :, 0], 1)
++        valid_width = torch.sum(mask[:, 0, :], 1)
++        valid_ratio_heigth = valid_height.float() / height
++        valid_ratio_width = valid_width.float() / width
++        valid_ratio = torch.stack([valid_ratio_width, valid_ratio_heigth], -1)
++        return valid_ratio
++
++    def gen_encoder_output_proposals(self, enc_output, padding_mask, spatial_shapes):
++        """Generate the encoder output proposals from encoded enc_output.
++
++        Args:
++            enc_output (Tensor[batch_size, sequence_length, hidden_size]): Output of the encoder.
++            padding_mask (Tensor[batch_size, sequence_length]): Padding mask for `enc_output`.
++            spatial_shapes (Tensor[num_feature_levels, 2]): Spatial shapes of the feature maps.
++
++        Returns:
++            `tuple(torch.FloatTensor)`: A tuple of feature map and bbox prediction.
++                - object_query (Tensor[batch_size, sequence_length, hidden_size]): Object query features. Later used to
++                  directly predict a bounding box. (without the need of a decoder)
++                - output_proposals (Tensor[batch_size, sequence_length, 4]): Normalized proposals, after an inverse
++                  sigmoid.
++        """
++        batch_size = enc_output.shape[0]
++        proposals = []
++        _cur = 0
++        for level, (height, width) in enumerate(spatial_shapes):
++            mask_flatten_ = padding_mask[:, _cur: (_cur + height * width)].view(batch_size, height, width, 1)
++            valid_height = torch.sum(~mask_flatten_[:, :, 0, 0], 1)
++            valid_width = torch.sum(~mask_flatten_[:, 0, :, 0], 1)
++
++            grid_y, grid_x = meshgrid(
++                torch.linspace(0, height - 1, height, dtype=torch.float32, device=enc_output.device),
++                torch.linspace(0, width - 1, width, dtype=torch.float32, device=enc_output.device),
++                indexing="ij",
++            )
++            grid = torch.cat([grid_x.unsqueeze(-1), grid_y.unsqueeze(-1)], -1)
++
++            scale = torch.cat([valid_width.unsqueeze(-1), valid_height.unsqueeze(-1)], 1).view(batch_size, 1, 1, 2)
++            grid = (grid.unsqueeze(0).expand(batch_size, -1, -1, -1) + 0.5) / scale
++            width_heigth = torch.ones_like(grid) * 0.05 * (2.0 ** level)
++            proposal = torch.cat((grid, width_heigth), -1).view(batch_size, -1, 4)
++            proposals.append(proposal)
++            _cur += height * width
++        output_proposals = torch.cat(proposals, 1)
++        output_proposals_valid = ((output_proposals > 0.01) & (output_proposals < 0.99)).all(-1, keepdim=True)
++        output_proposals = torch.log(output_proposals / (1 - output_proposals))  # inverse sigmoid
++        output_proposals = output_proposals.masked_fill(padding_mask.unsqueeze(-1), float("inf"))
++        output_proposals = output_proposals.masked_fill(~output_proposals_valid, float("inf"))
++
++        # assign each pixel as an object query
++        object_query = enc_output
++        object_query = object_query.masked_fill(padding_mask.unsqueeze(-1), float(0))
++        object_query = object_query.masked_fill(~output_proposals_valid, float(0))
++        object_query = self.enc_output_norm(self.enc_output(object_query))
++        return object_query, output_proposals
++
++    def get_proposal_pos_embed(self, proposals, num_pos_feats=512):
++        """Get the position embedding of the proposals."""
++
++        temperature = 10000
++        scale = 2 * math.pi
++
++        dim_t = torch.arange(num_pos_feats, dtype=torch.float32, device=proposals.device)
++        dim_t = temperature ** (2 * torch.div(dim_t, 2, rounding_mode="floor") / num_pos_feats)
++        # batch_size, num_queries, 4
++        proposals = proposals.sigmoid() * scale
++        # batch_size, num_queries, 4, 128
++        pos = proposals[:, :, :, None] / dim_t
++        # batch_size, num_queries, 4, 64, 2 -> batch_size, num_queries, 512
++        pos = torch.stack((pos[:, :, :, 0::2].sin(), pos[:, :, :, 1::2].cos()), dim=4).flatten(2)
++        return pos
++
++    @torch.jit.unused
++    def _set_aux_loss(self, outputs_class, outputs_coord):
++        # this is a workaround to make torchscript happy, as torchscript
++        # doesn't support dictionary with non-homogeneous values, such
++        # as a dict having both a Tensor and a list.
++        outputs_class = outputs_class.transpose(0, 1)
++        outputs_coord = outputs_coord.transpose(0, 1)
++        return [{"logits": a, "pred_boxes": b} for a, b in zip(outputs_class[:-1], outputs_coord[:-1])]
++
++    def _get_source_permutation_idx(self, indices):
++        # permute predictions following indices
++        batch_idx = torch.cat([torch.full_like(source, i) for i, (source, _) in enumerate(indices)])
++        source_idx = torch.cat([source for (source, _) in indices])
++        return batch_idx, source_idx
++
++    def class_agnostic_nms(self, batched_boxes, thres=0.9):
++        batched_boxes = center_to_corners_format(batched_boxes)
++        batched_ious = [bbox_overlaps(boxes, boxes) for boxes in batched_boxes]
++        nms_mask = torch.ones(batched_boxes.shape[:2], device=batched_boxes.device)
++        for batch_ind, ious in enumerate(batched_ious):
++            row, col = len(ious), len(ious[0])
++            overlaped_pairs = [(i, j) for i in range(row) for j in range(i+1, col) if ious[i][j] > thres]
++            masked_inds = []
++            for i, j in overlaped_pairs:
++                if i not in masked_inds and j not in masked_inds:
++                    masked_inds.append(j)
++            nms_mask[batch_ind, masked_inds] = 0.
++        return nms_mask
++
++    def box_area_filter(self, batched_boxes, thres=0.005):
++        area_mask = torch.ones(batched_boxes.shape[:2], device=batched_boxes.device)
++        box_areas = [[x[2] * x[3] for x in boxes] for boxes in batched_boxes]
++        box_areas = torch.tensor(box_areas, device=batched_boxes.device)
++        area_mask[box_areas < thres] = 0.
++        return area_mask
++
++    def extract_feature(
++        self,
++        sources,
++        masks,
++        output_attentions=None,
++        output_hidden_states=None,
++        return_dict=None,
++    ):
++        output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
++        output_hidden_states = (output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states)
++        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
++
++        position_embeddings_list = []
++        for source, mask in zip(sources, masks):
++            position_embeddings = self.position_encoding(source, mask).to(source.dtype)
++            position_embeddings_list.append(position_embeddings)
++
++        # Create queries
++        query_embeds = self.query_position_embeddings.weight
++
++        # Prepare encoder inputs (by flattening)
++        source_flatten = []
++        mask_flatten = []
++        lvl_pos_embed_flatten = []
++        spatial_shapes = []
++        for level, (source, mask, pos_embed) in enumerate(zip(sources, masks, position_embeddings_list)):
++            batch_size, num_channels, height, width = source.shape
++            spatial_shape = (height, width)
++            spatial_shapes.append(spatial_shape)
++            source = source.flatten(2).transpose(1, 2)
++            mask = mask.flatten(1)
++            pos_embed = pos_embed.flatten(2).transpose(1, 2)
++            lvl_pos_embed = pos_embed + self.level_embed[level].view(1, 1, -1)
++            lvl_pos_embed_flatten.append(lvl_pos_embed)
++            source_flatten.append(source)
++            mask_flatten.append(mask)
++        source_flatten = torch.cat(source_flatten, 1)
++        mask_flatten = torch.cat(mask_flatten, 1)
++        lvl_pos_embed_flatten = torch.cat(lvl_pos_embed_flatten, 1)
++        spatial_shapes = torch.as_tensor(spatial_shapes, dtype=torch.long, device=source_flatten.device)
++        level_start_index = torch.cat((spatial_shapes.new_zeros((1,)), spatial_shapes.prod(1).cumsum(0)[:-1]))
++        valid_ratios = torch.stack([self.get_valid_ratio(m) for m in masks], 1)
++        valid_ratios = valid_ratios.float()
++
++        # Fourth, sent source_flatten + mask_flatten + lvl_pos_embed_flatten (backbone + proj layer output) through encoder
++        # Also provide spatial_shapes, level_start_index and valid_ratios
++        encoder_outputs = self.encoder(
++            inputs_embeds=source_flatten,
++            attention_mask=mask_flatten,
++            position_embeddings=lvl_pos_embed_flatten,
++            spatial_shapes=spatial_shapes,
++            level_start_index=level_start_index,
++            valid_ratios=valid_ratios,
++            output_attentions=output_attentions,
++            output_hidden_states=output_hidden_states,
++            return_dict=return_dict,
++        )
++
++        # Fifth, prepare decoder inputs
++        batch_size, _, num_channels = encoder_outputs[0].shape
++        enc_outputs_class = None
++        enc_outputs_coord_logits = None
++        if self.config.two_stage:
++            object_query_embedding, output_proposals = self.gen_encoder_output_proposals(
++                encoder_outputs[0], ~mask_flatten, spatial_shapes
++            )
++            enc_outputs_class = self.decoder.class_embed_enc(object_query_embedding)
++            delta_bbox = self.decoder.bbox_embed[-1](object_query_embedding)
++            enc_outputs_coord_logits = delta_bbox + output_proposals
++
++            # only keep top scoring `config.two_stage_num_proposals` proposals
++            topk = self.config.two_stage_num_proposals
++            topk_proposals = torch.topk(enc_outputs_class[..., 0], topk, dim=1)[1]
++            topk_coords_logits = torch.gather(
++                enc_outputs_coord_logits, 1, topk_proposals.unsqueeze(-1).repeat(1, 1, 4)
++            )
++
++            topk_coords_logits = topk_coords_logits.detach()
++            reference_points = topk_coords_logits.sigmoid()
++            init_reference_points = reference_points
++            pos_trans_out = self.pos_trans_norm(self.pos_trans(
++                self.get_proposal_pos_embed(topk_coords_logits, num_pos_feats=num_channels // 2)))
++            # query_embed, target = torch.split(pos_trans_out, num_channels, dim=2)
++            target = query_embeds.unsqueeze(0).expand(batch_size, -1, -1)
++            query_embed, _ = torch.split(pos_trans_out, num_channels, dim=2)
++        else:
++            query_embed, target = torch.split(query_embeds, num_channels, dim=1)
++            query_embed = query_embed.unsqueeze(0).expand(batch_size, -1, -1)
++            target = target.unsqueeze(0).expand(batch_size, -1, -1)
++            reference_points = self.reference_points(query_embed).sigmoid()
++            init_reference_points = reference_points
++
++        decoder_outputs = self.decoder(
++            inputs_embeds=target,
++            position_embeddings=query_embed,
++            encoder_hidden_states=encoder_outputs[0],
++            encoder_attention_mask=mask_flatten,
++            reference_points=reference_points,
++            spatial_shapes=spatial_shapes,
++            level_start_index=level_start_index,
++            valid_ratios=valid_ratios,
++            output_attentions=output_attentions,
++            output_hidden_states=output_hidden_states,
++            return_dict=return_dict,
++        )
++
++        if not return_dict:
++            enc_outputs = tuple(value for value in [enc_outputs_class, enc_outputs_coord_logits] if value is not None)
++            tuple_outputs = (init_reference_points,) + decoder_outputs + encoder_outputs + enc_outputs
++
++            return tuple_outputs
++
++        return DeformableDetrModelOutput(
++            init_reference_points=init_reference_points,
++            last_hidden_state=decoder_outputs.last_hidden_state,
++            intermediate_hidden_states=decoder_outputs.intermediate_hidden_states,
++            intermediate_reference_points=decoder_outputs.intermediate_reference_points,
++            decoder_hidden_states=decoder_outputs.hidden_states,
++            decoder_attentions=decoder_outputs.attentions,
++            cross_attentions=decoder_outputs.cross_attentions,
++            encoder_last_hidden_state=encoder_outputs.last_hidden_state,
++            encoder_hidden_states=encoder_outputs.hidden_states,
++            encoder_attentions=encoder_outputs.attentions,
++            enc_outputs_class=enc_outputs_class,
++            enc_outputs_coord_logits=enc_outputs_coord_logits,
++        )
++
++    def forward_box(
++        self,
++        decoder_outputs,
++        target_boxes=None,
++    ):
++        hidden_states = decoder_outputs.intermediate_hidden_states
++        inter_references = decoder_outputs.intermediate_reference_points
++
++        last_level = hidden_states.shape[1] - 1
++        reference = inter_references[:, last_level-1]
++        reference = inverse_sigmoid(reference)
++        delta_bbox = self.bbox_embed[last_level](hidden_states[:, last_level])
++        outputs_coord_logits = delta_bbox + reference
++        pred_boxes = outputs_coord_logits.sigmoid()
++
++        outputs_class = self.class_embed[last_level](hidden_states[:, last_level])
++        score = torch.max(outputs_class.sigmoid(), dim=-1).values
++
++        nms_mask = self.class_agnostic_nms(pred_boxes, thres=0.9)
++        size_mask = self.box_area_filter(pred_boxes, thres=0.005)
++        if all(torch.sum(nms_mask * size_mask, dim=-1) >= 12):
++            score *= nms_mask * size_mask
++        elif all(torch.sum(nms_mask, dim=-1) >= 12):
++            score *= nms_mask
++        selected_idx = torch.topk((score * nms_mask), k=12, dim=-1, sorted=False).indices
++        pred_boxes = torch.stack([pred_boxes[i, idx] for i, idx in enumerate(selected_idx)])
++
++        loss_loc, matched_idx = None, None
++        if target_boxes is not None:
++            matcher = BoxOnlyHungarianMatcher(bbox_cost=self.config.bbox_cost, giou_cost=self.config.giou_cost)
++            indices = matcher(pred_boxes, target_boxes)
++
++            num_boxes = sum(len(t) for t in target_boxes)
++            num_boxes = torch.as_tensor([num_boxes], dtype=torch.float, device=pred_boxes.device)
++            num_boxes = torch.clamp(num_boxes, min=1).item()
++
++            idx = self._get_source_permutation_idx(indices)
++            source_boxes = pred_boxes[idx]
++            target_boxes = torch.cat([t[i] for t, (_, i) in zip(target_boxes, indices)], dim=0)
++
++            loss_bbox = nn.functional.l1_loss(source_boxes, target_boxes, reduction="none")
++            loss_bbox = loss_bbox.sum() / num_boxes
++            loss_giou = 1 - torch.diag(generalized_box_iou(
++                center_to_corners_format(source_boxes),
++                center_to_corners_format(target_boxes))
++            )
++            loss_giou = loss_giou.sum() / num_boxes
++            loss_loc = self.config.bbox_loss_coefficient * loss_bbox + self.config.giou_loss_coefficient * loss_giou
++
++            src_indices = [x[0] for x in indices]
++            tgt_indices = [x[1] for x in indices]
++            permute_indices = [sorted(range(len(x)), key=lambda k: x[k]) for x in tgt_indices]
++            src_permuted = [x[i] for i, x in zip(permute_indices, src_indices)]
++            matched_idx = torch.cat(src_permuted)
++
++        return pred_boxes, selected_idx, matched_idx, loss_loc
++
++    def forward(
++        self,
++        sources,
++        masks,
++        labels=None,
++        output_attentions=None,
++        output_hidden_states=None,
++        return_dict=None,
++    ):
++        return_dict = return_dict if return_dict is not None else self.config.use_return_dict
++
++        outputs = self.extract_feature(
++            sources,
++            masks,
++            output_attentions,
++            output_hidden_states,
++            return_dict,
++        )
++
++        hidden_states = outputs.intermediate_hidden_states if return_dict else outputs[2]
++        init_reference = outputs.init_reference_points if return_dict else outputs[0]
++        inter_references = outputs.intermediate_reference_points if return_dict else outputs[3]
++
++        # class logits + predicted bounding boxes
++        outputs_classes_coco = []
++        outputs_classes_sa1b = []
++        outputs_coords = []
++
++        for level in range(hidden_states.shape[1]):
++            if level == 0:
++                reference = init_reference
++            else:
++                reference = inter_references[:, level - 1]
++            reference = inverse_sigmoid(reference)
++            outputs_class_coco = self.class_embed_coco[level](hidden_states[:, level])
++            outputs_class_sa1b = self.class_embed_sa1b[level](hidden_states[:, level])
++            delta_bbox = self.bbox_embed[level](hidden_states[:, level])
++            if reference.shape[-1] == 4:
++                outputs_coord_logits = delta_bbox + reference
++            elif reference.shape[-1] == 2:
++                delta_bbox[..., :2] += reference
++                outputs_coord_logits = delta_bbox
++            else:
++                raise ValueError(f"reference.shape[-1] should be 4 or 2, but got {reference.shape[-1]}")
++            outputs_coord = outputs_coord_logits.sigmoid()
++            outputs_classes_coco.append(outputs_class_coco)
++            outputs_classes_sa1b.append(outputs_class_sa1b)
++            outputs_coords.append(outputs_coord)
++        # Keep batch_size as first dimension
++        outputs_class_coco = torch.stack(outputs_classes_coco, dim=1)
++        outputs_class_sa1b = torch.stack(outputs_classes_sa1b, dim=1)
++        outputs_coord = torch.stack(outputs_coords, dim=1)
++        outputs_class = {
++            'coco': outputs_class_coco,
++            'sa1b': outputs_class_sa1b
++        }
++        logits = {
++            'coco': outputs_class_coco[:, -1],
++            'sa1b': outputs_class_sa1b[:, -1]
++        }
++        pred_boxes = outputs_coord[:, -1]
++
++        loss, loss_dict, auxiliary_outputs = None, None, None
++        if labels is not None:
++            matcher = DeformableDetrHungarianMatcher(
++                class_cost=self.config.class_cost, bbox_cost=self.config.bbox_cost, giou_cost=self.config.giou_cost
++            )
++            losses = ["labels", "boxes", "cardinality"]
++            criterion = DeformableDetrLossX(
++                matcher=matcher,
++                num_classes=self.config.num_labels,
++                focal_alpha=self.config.focal_alpha,
++                losses=losses,
++            ).to(self.device)
++
++            source = labels[0]['source']
++            outputs_loss = dict()
++            outputs_loss["logits"] = logits[source]
++            outputs_loss["pred_boxes"] = pred_boxes
++            if self.config.auxiliary_loss:
++                auxiliary_outputs = self._set_aux_loss(outputs_class[source], outputs_coord)
++                outputs_loss["auxiliary_outputs"] = auxiliary_outputs
++            if self.config.two_stage:
++                enc_outputs_coord = outputs.enc_outputs_coord_logits.sigmoid()
++                outputs_loss["enc_outputs"] = {"logits": outputs.enc_outputs_class, "pred_boxes": enc_outputs_coord}
++
++            loss_dict = criterion(outputs_loss, labels)
++
++            # Fourth: compute total loss, as a weighted sum of the various losses
++            weight_dict = {
++                "loss_ce": self.config.cls_loss_coefficient,
++                "loss_bbox": self.config.bbox_loss_coefficient,
++                "loss_giou": self.config.giou_loss_coefficient
++            }
++            if self.config.auxiliary_loss:
++                aux_weight_dict = {}
++                for i in range(self.config.decoder_layers - 1):
++                    aux_weight_dict.update({k + f"_{i}": v for k, v in weight_dict.items()})
++                weight_dict.update(aux_weight_dict)
++            if self.config.two_stage:
++                weight_dict["loss_ce_enc"] = self.config.cls_loss_coefficient
++                weight_dict["loss_bbox_enc"] = self.config.bbox_loss_coefficient
++                weight_dict["loss_giou_enc"] = self.config.giou_loss_coefficient
++            loss = sum(loss_dict[k] * weight_dict[k] for k in loss_dict.keys() if k in weight_dict)
++
++        if not return_dict:
++            if auxiliary_outputs is not None:
++                output = (logits, pred_boxes) + auxiliary_outputs + outputs
++            else:
++                output = (logits, pred_boxes) + outputs
++            tuple_outputs = ((loss, loss_dict) + output) if loss is not None else output
++
++            return tuple_outputs
++
++        dict_outputs = DeformableDetrObjectDetectionOutput(
++            loss=loss,
++            loss_dict=loss_dict,
++            logits=logits,
++            pred_boxes=pred_boxes,
++            auxiliary_outputs=auxiliary_outputs,
++            last_hidden_state=outputs.last_hidden_state,
++            decoder_hidden_states=outputs.decoder_hidden_states,
++            decoder_attentions=outputs.decoder_attentions,
++            cross_attentions=outputs.cross_attentions,
++            encoder_last_hidden_state=outputs.encoder_last_hidden_state,
++            encoder_hidden_states=outputs.encoder_hidden_states,
++            encoder_attentions=outputs.encoder_attentions,
++            intermediate_hidden_states=outputs.intermediate_hidden_states,
++            intermediate_reference_points=outputs.intermediate_reference_points,
++            init_reference_points=outputs.init_reference_points,
++            enc_outputs_class=outputs.enc_outputs_class,
++            enc_outputs_coord_logits=outputs.enc_outputs_coord_logits,
++        )
++
++        return dict_outputs
+diff --git a/unipixel/model/qwen2_5_vl.py b/unipixel/model/qwen2_5_vl.py
+index 6601ed7..f4c56f2 100644
+--- a/unipixel/model/qwen2_5_vl.py
++++ b/unipixel/model/qwen2_5_vl.py
+@@ -1,9 +1,11 @@
+ # Copyright (c) 2025 Ye Liu. Licensed under the BSD-3-Clause License.
+ 
++import contextlib
+ import random
+ 
+ import torch
+ import torch.nn as nn
++from torchvision.ops import box_iou
+ from hydra import compose
+ from hydra.utils import instantiate
+ from nncore.nn import constant_init_, xavier_init_
+@@ -16,6 +18,8 @@ from sam2.loss_fns import MultiStepMultiMasksAndIous
+ from sam2.modeling.position_encoding import PositionEmbedding1DRandom
+ from sam2.modeling.sam.prompt_encoder import PromptEncoder
+ from sam2.sam2_train import BatchedVideoDatapoint
++from unipixel.model.sparrow import (DDETRProposer, FiltrationHead, filtration_loss, resize_for_proposer, select_boxes,
++                                    select_tsf)
+ 
+ 
+ def cache_state_hook(module, inputs, outputs=None):
+@@ -103,8 +107,45 @@ class PixelQwen2_5_VLForConditionalGeneration(Qwen2_5_VLForConditionalGeneration
+                 focal_alpha_obj_score=-1.0,
+                 focal_gamma_obj_score=0.0)
+ 
++            # SPARROW dual prompt: L->V box adapter W_b and the filtration head (the proposer is loaded lazily)
++            if getattr(self.config, 'ddetr_model_path', None):
++                box_dim = 256  # hidden size of the D-DETR proposer
++                self.box_head = nn.Sequential(
++                    Qwen2RMSNorm(llm_dim), nn.Linear(llm_dim, llm_dim), nn.GELU(), nn.Linear(llm_dim, box_dim))
++                self.filter_head = FiltrationHead(dim=box_dim)
++                if getattr(self.config, 'sparrow_box_token', False):  # SPARROW [BOX] token embedding (_box_state)
++                    self.box_token = nn.Parameter(torch.zeros(llm_dim))
++
++            self.sam2.box_multimask = getattr(self.config, 'box_multimask', False)
++            self.sam2.box_select = getattr(self.config, 'box_select', False)
++
+         self.post_init()
+ 
++    @torch.no_grad()
++    def init_sparrow_parameters(self):
++        # called when SPARROW heads are added to a checkpoint that does not have them yet
++        for m in self.box_head.modules():
++            if isinstance(m, nn.Linear):
++                xavier_init_(m, distribution='uniform')
++            elif isinstance(m, Qwen2RMSNorm):
++                m.weight.fill_(1.0)
++        self.filter_head.reset_parameters()
++
++    def get_proposer(self):
++        # the frozen D-DETR proposer is kept outside the module tree so it is never saved, cast or wrapped with the MLLM
++        proposer = self.__dict__.get('_proposer')
++        if proposer is None:
++            proposer = DDETRProposer.from_pretrained(self.config.ddetr_model_path).to(self.device)
++            self.__dict__['_proposer'] = proposer
++        return proposer
++
++    def get_proposals(self, frames):
++        return self.get_proposer()(
++            resize_for_proposer(frames[:1].to(self.device)),
++            score_power=tuple(getattr(self.config, 'proposal_score_power', (0.3, 0.7))),
++            nms_thr=getattr(self.config, 'proposal_nms_thr', 0.8),
++            topk=getattr(self.config, 'proposal_topk', 100))[0]
++
+     @torch.no_grad()
+     def init_parameters(self):
+         # initialize ref_encoder with weights from sam2.sam_prompt_encoder
+@@ -159,9 +200,18 @@ class PixelQwen2_5_VLForConditionalGeneration(Qwen2_5_VLForConditionalGeneration
+                 point_frames=None,
+                 refer_mask=None,
+                 label_obj_to_frame_idx=None,
+-                label_mask=None):
++                label_mask=None,
++                label_boxes=None,
++                tsf_pixel_values=None,
++                tsf_grid_thw=None,
++                tsf_counts=None,
++                tsf_boxes=None,
++                sparrow_boxes=None):
+         if caching := not self.training and (past_key_values is None or len(past_key_values) == 0):
+             self.seg = []
++            # SPARROW: box prompts used for each <seg> (xyxy pixels or None) and the cached frame-0 proposals
++            self.box = []
++            self.proposals = None
+ 
+         # move input_ids to the correct device (in case of auto device map)
+         input_ids = input_ids.to(self.model.language_model.embed_tokens.weight.device)
+@@ -272,32 +322,60 @@ class PixelQwen2_5_VLForConditionalGeneration(Qwen2_5_VLForConditionalGeneration
+                 else:
+                     assert not mem_mask.any()
+ 
++            if tsf_pixel_values is not None:
++                # SPARROW TSF: crops of each tracked target go through the spatial encoder and V->L adapter
++                # (Z = W_g(F_g(B))), K representatives per target fill its <tsf> tokens. This must run after <mem>
++                # since encoding the crops overwrites the cached merger state used above.
++                crop_feats = torch.stack([e.mean(dim=0) for e in self.get_image_features(tsf_pixel_values, tsf_grid_thw)])
++                tsf_emb, base_idx = [], 0
++                for counts, boxes in zip(tsf_counts, tsf_boxes):
++                    for num in counts or []:
++                        tsf_emb.append(select_tsf(crop_feats[base_idx:base_idx + num], boxes[:num], k=self.config.tsf_k))
++                        base_idx, boxes = base_idx + num, boxes[num:]
++                tsf_emb = torch.cat(tsf_emb).to(device, dtype)
++                tsf_mask = input_ids == self.config.tsf_token_id
++                assert tsf_emb.size(0) == tsf_mask.sum(), (tsf_emb.size(), tsf_mask.sum())
++                inputs_embeds = inputs_embeds.masked_scatter(tsf_mask.unsqueeze(-1).expand_as(inputs_embeds), tsf_emb)
++
++        # SPARROW Stage 2 only trains heads on top of the LLM (W_b and the filtration head, or <seg> head / SAM2 decoder
++        # in the mask-aligned variant), so a frozen LLM runs without building its backward graph
++        filter_stage = self.training and getattr(self.config, 'sparrow_stage', None) == 'filter'
++        frozen_llm = self.training and not any(p.requires_grad for p in self.model.language_model.parameters())
++
+         # ensure gradient tracking (in case that embed_tokens has been frozen)
+-        if self.training and not inputs_embeds.requires_grad:
++        if self.training and not frozen_llm and not inputs_embeds.requires_grad:
+             inputs_embeds.requires_grad = True
+ 
+-        outputs = super().forward(
+-            input_ids=input_ids,
+-            attention_mask=attention_mask,
+-            position_ids=position_ids,
+-            past_key_values=past_key_values,
+-            inputs_embeds=inputs_embeds,
+-            labels=labels,
+-            use_cache=not self.training,
+-            output_attentions=output_attentions,
+-            output_hidden_states=output_hidden_states,
+-            return_dict=True,
+-            pixel_values=pixel_values,
+-            pixel_values_videos=pixel_values_videos,
+-            image_grid_thw=image_grid_thw,
+-            video_grid_thw=video_grid_thw,
+-            rope_deltas=rope_deltas,
+-            cache_position=cache_position,
+-            second_per_grid_ts=second_per_grid_ts)
++        with torch.no_grad() if frozen_llm else contextlib.nullcontext():
++            outputs = super().forward(
++                input_ids=input_ids,
++                attention_mask=attention_mask,
++                position_ids=position_ids,
++                past_key_values=past_key_values,
++                inputs_embeds=inputs_embeds,
++                labels=None if filter_stage else labels,
++                use_cache=not self.training or (filter_stage and hasattr(self, 'box_token')),  # SPARROW: _box_state
++                output_attentions=output_attentions,
++                output_hidden_states=output_hidden_states,
++                return_dict=True,
++                pixel_values=pixel_values,
++                pixel_values_videos=pixel_values_videos,
++                image_grid_thw=image_grid_thw,
++                video_grid_thw=video_grid_thw,
++                rope_deltas=rope_deltas,
++                cache_position=cache_position,
++                second_per_grid_ts=second_per_grid_ts)
++
++        if filter_stage:
++            # dict assignment registers the key (the LM loss was None, so 'loss' is not a key of the output yet)
++            outputs['loss'] = self._filtration_loss(input_ids, frames, label_boxes,
++                                                    outputs.past_key_values if hasattr(self, 'box_token') else None)
++            return outputs
+ 
+         if self.config.sam2_config is not None and self.config.sam2_enable_decoder and frames is not None:
+             # decoder block -> -2 -> decoder block -> state -> norm -> -1
+-            seg_tokens_all = self.seg_head(self.model.language_model.norm.state)
++            llm_state = self.model.language_model.norm.state
++            seg_tokens_all = self.seg_head(llm_state)
+             seg_tokens_all = seg_tokens_all.reshape(*seg_tokens_all.shape[:2], self.config.sam2_hidden_tokens, -1)
+ 
+             if self.training and label_obj_to_frame_idx is not None and label_mask is not None:
+@@ -308,9 +386,11 @@ class PixelQwen2_5_VLForConditionalGeneration(Qwen2_5_VLForConditionalGeneration
+                     # supervise all <seg> tokens (including those in inputs)
+                     inds = torch.where(shift_inputs[batch_idx] == self.config.seg_token_id)[0]
+                     assert inds.size(0) == mask.size(1)
++                    obj_inds = list(range(inds.size(0)))
+ 
+                     if self.config.sample_objects > 0 and inds.size(0) > self.config.sample_objects:
+                         sample_inds = random.sample(list(range(inds.size(0))), self.config.sample_objects)
++                        obj_inds = sample_inds
+                         obj_to_frame_idx = obj_to_frame_idx[:, sample_inds]
+                         inds = inds[sample_inds]
+                         mask = mask[:, sample_inds]
+@@ -325,7 +405,18 @@ class PixelQwen2_5_VLForConditionalGeneration(Qwen2_5_VLForConditionalGeneration
+                         masks = mask  # t * o * h * w
+ 
+                     data = BatchedVideoDatapoint(img_batch=img_batch, obj_to_frame_idx=obj_to_frame_idx, masks=masks)
+-                    pred = self.sam2(data, seg_tokens)
++                    point_inputs = None
++                    if getattr(self.config, 'sparrow_stage', None) == 'mask_aligned' and label_boxes is not None \
++                            and not self.config.sam2_batch_mode:
++                        point_inputs = self._train_box_prompts([label_boxes[batch_idx][i] for i in obj_inds])
++
++                    hidden = seg_tokens
++                    if point_inputs is not None and (point_inputs['point_labels'][:, 0] == 2).all() \
++                            and random.random() < getattr(self.config, 'box_only_prob', 0):
++                        # box-only prompts: UniPixel's SAM2 decoder was tuned with <seg> prompts only and has to
++                        # relearn boxes before joint box + <seg> prompts can help
++                        hidden = None
++                    pred = self.sam2(data, hidden, point_inputs=point_inputs)
+ 
+                     loss_seg = self.loss_seg(pred, masks)
+                     loss_seg = loss_seg['core_loss'] / masks.size(0)
+@@ -337,19 +428,30 @@ class PixelQwen2_5_VLForConditionalGeneration(Qwen2_5_VLForConditionalGeneration
+                 outputs.loss = outputs.loss + loss_seg_all / avg_factor
+             else:
+                 assert len(frames) == len(frame_size) == 1
+-                seg_tokens = []
++                seg_tokens, seg_states = [], []
++                box_token = hasattr(self, 'box_token') and getattr(self.config, 'sparrow_box', False)
+ 
+                 if caching:
+                     # case 1: input contains <seg>
+                     shift_inputs = input_ids[..., 1:].contiguous()
+                     inds = torch.where(shift_inputs[0] == self.config.seg_token_id)[0].to(seg_tokens_all.device)
+                     seg_tokens += [t for t in seg_tokens_all[0][inds].unsqueeze(1)]
++                    if box_token:  # SPARROW: the state of the [BOX] after each <seg> feeds W_b instead
++                        seg_states += [self._box_state(outputs.past_key_values, 0, int(i) + 2)[None] for i in inds]
++                    else:
++                        seg_states += [s for s in llm_state[0][inds].unsqueeze(1)]
+ 
+                 if outputs.logits[0, -1].argmax() == self.config.seg_token_id:
+                     # case 2: output contains <seg>
+                     seg_tokens.append(seg_tokens_all[0, -1, None])
++                    if box_token:  # <seg> is not cached yet: the side step feeds <seg>, then [BOX]
++                        seg_emb = self.model.language_model.embed_tokens.weight[self.config.seg_token_id, None]
++                        seg_states.append(self._box_state(outputs.past_key_values, 0,
++                                                          outputs.past_key_values.get_seq_length(), pre=seg_emb)[None])
++                    else:
++                        seg_states.append(llm_state[0, -1, None])
+ 
+-                for seg_token in seg_tokens:
++                for seg_token, seg_state in zip(seg_tokens, seg_states):
+                     if self.config.sam2_batch_mode:
+                         pred_mask = []
+                         for idx in range(frames[0].size(0)):
+@@ -358,15 +460,161 @@ class PixelQwen2_5_VLForConditionalGeneration(Qwen2_5_VLForConditionalGeneration
+                             pred_mask += [o[2] for o in self.sam2.propagate_in_video(state, verbose=False)]
+                         pred_mask = torch.cat(pred_mask, dim=1)
+                     else:
++                        # SPARROW box prompts for the i-th <seg> in this sample, (num_boxes, 4) xyxy pixels or None:
++                        # given externally (e.g. oracle probes) or selected by the filtration head
++                        idx, confident = len(self.seg), False
++                        if sparrow_boxes is not None:
++                            boxes = sparrow_boxes[0][idx] if idx < len(sparrow_boxes[0]) else None
++                        else:
++                            boxes, confident = self._predict_boxes(seg_state, frames[0], frame_size[0])
+                         state = self.sam2.init_state(frames[0], frame_size[0])
+-                        self.sam2.add_new_hidden_state(state, 0, 0, seg_token)
++                        if boxes is not None and not confident and getattr(self.config, 'box_gate', None):
++                            boxes = self._gate_boxes(state, seg_token, boxes)
++                        self.box.append(boxes)
++                        self._add_sam2_prompts(state, seg_token, boxes)
++                        # optionally also prompt <seg> on evenly spaced later frames (Sa2VA-style key frames), so
++                        # that SAM2 re-anchors the target instead of tracking it from frame 0 alone. Frame 0 is left out
++                        # (1-frame clips): SAM2 asserts on a second prompt there, which failed 3% of the VidSTG samples
++                        num_prompts = getattr(self.config, 'seg_prompt_frames', 1)
++                        frames_t = torch.linspace(0, state['num_frames'] - 1, num_prompts).round().long()[1:].tolist()
++                        for t in sorted(set(frames_t) - {0}):
++                            self.sam2.add_new_hidden_state(state, t, 0, seg_token)
+                         pred_mask = torch.cat([o[2] for o in self.sam2.propagate_in_video(state, verbose=False)], dim=1)
++                        # one SAM2 object per box prompt, merged into a single mask for this <seg>
++                        pred_mask = pred_mask.amax(dim=0, keepdim=True)
+ 
+                     assert pred_mask.size(1) == frames[0].size(0)
+                     self.seg.append((pred_mask > 0).cpu())
+ 
+         return outputs
+ 
++    def _box_state(self, cache, b, n, pre=None):
++        # SPARROW [BOX] token, right after <seg> as in the paper's answer "Sure, it is <seg> <box>.": a side step on a
++        # copy of the first n cached positions (up to and including that <seg>), so the generation and the <seg> states
++        # are unchanged. pre: embeddings fed before [BOX] (the <seg> itself when it is not cached yet). Positions follow
++        # decoding (index + rope delta). The [BOX] embedding (box_token, a copy of <seg>'s at the start of Stage 2) is the
++        # only trained input (the step is recomputed in the backward pass); its last-layer state is the W_b input.
++        from torch.utils.checkpoint import checkpoint
++        from transformers.cache_utils import DynamicCache
++        emb = self.box_token.to(cache.key_cache[0].dtype)[None]
++        if pre is not None:
++            emb = torch.cat((pre.to(emb.dtype), emb))
++        emb = emb[None]
++        cache_position = torch.arange(n, n + emb.size(1), device=emb.device)
++        pos = (cache_position + self.model.rope_deltas[b].to(emb.device)).view(1, 1, -1).expand(3, 1, -1)
++        kv = [t[b:b + 1, :, :n].detach() for pair in zip(cache.key_cache, cache.value_cache) for t in pair]
++
++        def step(e, *kv):
++            side = DynamicCache()
++            for layer in range(len(kv) // 2):
++                side.update(kv[2 * layer], kv[2 * layer + 1], layer)
++            out = self.model.language_model(inputs_embeds=e, position_ids=pos, past_key_values=side,
++                                            cache_position=cache_position, use_cache=True)
++            return out.last_hidden_state[0, -1]
++
++        return checkpoint(step, emb, *kv, use_reentrant=False) if torch.is_grad_enabled() else step(emb, *kv)
++
++    def _filtration_loss(self, input_ids, frames, label_boxes, cache=None):
++        # SPARROW Stage 2: score and refine the frame-0 proposals of every <seg> target with its W_b embedding (that of
++        # the [BOX] after the <seg> when a cache is given, see _box_state)
++        state = self.model.language_model.norm.state
++        shift_inputs = input_ids[..., 1:]
++        losses = []
++        for batch_idx in range(input_ids.size(0)):
++            inds = torch.where(shift_inputs[batch_idx] == self.config.seg_token_id)[0]
++            if inds.numel() == 0 or label_boxes is None:
++                continue
++            assert inds.size(0) == len(label_boxes[batch_idx]), (inds.size(0), len(label_boxes[batch_idx]))
++            proposals = self.get_proposals(frames[batch_idx])
++            emb = state[batch_idx, inds] if cache is None else torch.stack(
++                [self._box_state(cache, batch_idx, int(i) + 2) for i in inds])
++            logits, refined = self.filter_head(self.box_head(emb), proposals)
++            losses.append(filtration_loss(logits, refined, proposals, label_boxes[batch_idx]))
++        if len(losses) == 0:
++            # keep the trainable parameters in the graph so that all ranks reduce the same gradients
++            return sum(p.sum() * 0 for p in self.parameters() if p.requires_grad)
++        return torch.stack(losses).mean()
++
++    def _train_box_prompts(self, boxes):
++        # SPARROW mask-aligned training: jittered ground-truth boxes (union of the instances of each target) prompt the
++        # first frame jointly with <seg>, and are dropped per sample so that <seg>-only prompting keeps working
++        if random.random() < getattr(self.config, 'box_prompt_drop', 0.3) or all(b.numel() == 0 for b in boxes):
++            return None
++        size = self.config.sam2_image_size
++        coords, labels = [], []
++        for obj_boxes in boxes:
++            if obj_boxes.numel() == 0:
++                # absent on the prompt frame: padding points, i.e. no box for this target
++                coords.append(torch.zeros(2, 2))
++                labels.append(torch.IntTensor([-1, -1]))
++                continue
++            box = torch.cat((obj_boxes[:, :2].min(dim=0).values, obj_boxes[:, 2:].max(dim=0).values)).float().cpu()
++            box = (box + (torch.rand(4) * 2 - 1) * 0.1 * (box[2:] - box[:2]).repeat(2)).clamp(0, 1)
++            coords.append(box.view(2, 2) * size)
++            labels.append(torch.IntTensor([2, 3]))
++        return dict(point_coords=torch.stack(coords).to(self.device), point_labels=torch.stack(labels).to(self.device))
++
++    @torch.no_grad()
++    def _predict_boxes(self, seg_state, frames, frame_size):
++        # SPARROW dual prompt at inference: pick (refined) frame-0 proposals for one <seg>, None means <seg> only;
++        # also returns whether the boxes passed the score threshold (the top-1 fallback below it did not)
++        if not getattr(self.config, 'sparrow_box', False):
++            return None, False
++        if self.proposals is None:
++            self.proposals = self.get_proposals(frames)
++        logits, refined = self.filter_head(self.box_head(seg_state), self.proposals)
++        score_thr = getattr(self.config, 'box_score_thr', 0.5)
++        boxes = select_boxes(
++            logits,
++            refined,
++            score_thr=score_thr,
++            max_num=getattr(self.config, 'box_max_num', 4),
++            fallback=getattr(self.config, 'box_fallback', 'seg'))[0]
++        if boxes is None:
++            return None, False
++        confident = bool(logits[0].sigmoid().max() > score_thr)
++        if confident and len(boxes) > 1 and getattr(self.config, 'box_unique', False):
++            # several confident boxes: an ambiguous or multi-object query, which <seg> alone handles better
++            return None, False
++        h, w = frame_size
++        return boxes.float().cpu() * torch.Tensor([w, h, w, h]), confident
++
++    def _gate_boxes(self, state, seg_token, boxes):
++        # keep the box prompts below the score threshold only if they agree with the <seg>-only first-frame mask (box
++        # IoU >= box_gate): the filtration head finds the target less often than <seg> does, and a box on another object
++        # costs more than a right box gains
++        _, _, masks = self.sam2.add_new_hidden_state(state, 0, 0, seg_token)
++        self.sam2.reset_state(state)
++        ys, xs = torch.where(masks[0, 0] > 0)
++        if ys.numel() == 0:
++            return None
++        seg_box = torch.stack((xs.min(), ys.min(), xs.max() + 1, ys.max() + 1)).float().cpu()[None]
++        keep = box_iou(boxes.float(), seg_box)[:, 0] >= self.config.box_gate
++        return boxes[keep] if keep.any() else None
++
++    def _add_sam2_prompts(self, state, seg_token, boxes=None):
++        # prompt frame 0 with the <seg> hidden states, optionally combined with box prompts (SPARROW dual prompt)
++        if boxes is None or len(boxes) == 0:
++            self.sam2.add_new_hidden_state(state, 0, 0, seg_token)
++            return
++
++        if getattr(self.config, 'box_merge', 'instances') == 'union':
++            # one prompt covering all selected boxes (as in mask-aligned training) instead of one object per box
++            boxes = torch.cat((boxes[:, :2].min(dim=0).values, boxes[:, 2:].max(dim=0).values))[None]
++
++        mode = getattr(self.config, 'box_mode', 'joint')
++        for obj_id, box in enumerate(boxes.float().cpu()):
++            if mode == 'joint':
++                self.sam2.add_new_hidden_state(state, 0, obj_id, seg_token, box=box)
++            elif mode == 'sequential':
++                # VideoGLaMM-style: decode <seg> first, then refine with the box (previous mask as dense prompt)
++                self.sam2.add_new_hidden_state(state, 0, obj_id, seg_token)
++                self.sam2.add_new_points_or_box(state, 0, obj_id, box=box)
++            elif mode == 'box_only':
++                self.sam2.add_new_points_or_box(state, 0, obj_id, box=box)
++            else:
++                raise ValueError(f'unknown box mode: {mode}')
++
+     def prepare_inputs_for_generation(self,
+                                       *args,
+                                       cache_position=None,
+@@ -376,16 +624,26 @@ class PixelQwen2_5_VLForConditionalGeneration(Qwen2_5_VLForConditionalGeneration
+                                       point_labels=None,
+                                       point_frames=None,
+                                       refer_mask=None,
++                                      tsf_pixel_values=None,
++                                      tsf_grid_thw=None,
++                                      tsf_counts=None,
++                                      tsf_boxes=None,
++                                      sparrow_boxes=None,
+                                       **kwargs):
+         model_inputs = super().prepare_inputs_for_generation(*args, cache_position=cache_position, **kwargs)
+ 
+         model_inputs.update({
+             'frames': frames,
+             'frame_size': frame_size,
++            'sparrow_boxes': sparrow_boxes,
+             'point_coords': point_coords if cache_position[0] == 0 else None,
+             'point_labels': point_labels if cache_position[0] == 0 else None,
+             'point_frames': point_frames if cache_position[0] == 0 else None,
+-            'refer_mask': refer_mask if cache_position[0] == 0 else None
++            'refer_mask': refer_mask if cache_position[0] == 0 else None,
++            'tsf_pixel_values': tsf_pixel_values if cache_position[0] == 0 else None,
++            'tsf_grid_thw': tsf_grid_thw if cache_position[0] == 0 else None,
++            'tsf_counts': tsf_counts if cache_position[0] == 0 else None,
++            'tsf_boxes': tsf_boxes if cache_position[0] == 0 else None
+         })
+ 
+         return model_inputs
+diff --git a/unipixel/model/sparrow.py b/unipixel/model/sparrow.py
+new file mode 100644
+index 0000000..093c84b
+--- /dev/null
++++ b/unipixel/model/sparrow.py
+@@ -0,0 +1,258 @@
++# SPARROW components for UniPixel: the frozen class-agnostic D-DETR proposer and box helpers.
++
++import nncore
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++from hydra import compose
++from hydra.utils import instantiate
++from torchvision.ops import box_iou, generalized_box_iou, nms, roi_align
++from transformers import DeformableDetrConfig
++
++from unipixel.model.ddetr_transformer import DeformableDetrTransformer
++
++# input resolution the proposer was pretrained at
++PROPOSER_SIZE = 448
++
++
++class LayerNorm2d(nn.Module):
++    """LayerNorm over the channel dimension of (B, C, H, W) tensors (same parameters as the D-DETR checkpoint)."""
++
++    def __init__(self, num_channels, eps=1e-6):
++        super().__init__()
++        self.weight = nn.Parameter(torch.ones(num_channels))
++        self.bias = nn.Parameter(torch.zeros(num_channels))
++        self.eps = eps
++
++    def forward(self, x):
++        u = x.mean(1, keepdim=True)
++        s = (x - u).pow(2).mean(1, keepdim=True)
++        x = (x - u) / torch.sqrt(s + self.eps)
++        return self.weight[:, None, None] * x + self.bias[:, None, None]
++
++
++class DDETRProposer(nn.Module):
++    """
++    Class-agnostic Deformable-DETR proposer on a frozen SAM2 Hiera-L encoder, ported from SPARROW's
++    CustomDDETRSAM2Model so that its checkpoint loads unchanged. It runs on its own 448x448 input and is never trained.
++    """
++
++    def __init__(self, ddetr_cfg, sam2_cfg='configs/sam2/sam2_hiera_l'):
++        super().__init__()
++        self.vis_encoder = instantiate(compose(config_name=sam2_cfg).model.image_encoder)
++        self.ddetr_transformer = DeformableDetrTransformer(ddetr_cfg)
++
++        channels = [layer.conv.out_channels for layer in self.vis_encoder.neck.convs]
++        if self.vis_encoder.scalp > 0:
++            channels = channels[:-self.vis_encoder.scalp]
++
++        dim, num_levels = ddetr_cfg.d_model, ddetr_cfg.num_feature_levels
++        num_base = min(num_levels, len(channels))
++        input_proj = [nn.Sequential(nn.Conv2d(c, dim, kernel_size=1), LayerNorm2d(dim)) for c in channels[-num_base:]]
++        for _ in range(num_base, num_levels):
++            input_proj.append(nn.Sequential(nn.Conv2d(dim, dim, kernel_size=3, stride=2, padding=1), LayerNorm2d(dim)))
++        self.input_proj = nn.ModuleList(input_proj)
++
++        self.hidden_dim = dim
++
++    @classmethod
++    def from_pretrained(cls, path):
++        cfg = nncore.load(nncore.join(path, 'config.json'))
++        # the compiled deformable attention kernel is not shipped with transformers 4.53, use the PyTorch path
++        ddetr_cfg = DeformableDetrConfig(**{**cfg['ddetr_cfg'], 'disable_custom_kernels': True})
++        model = cls(ddetr_cfg, sam2_cfg=f"configs/sam2/{nncore.pure_name(cfg['sam2_cfg'])}")
++        state_dict = torch.load(nncore.join(path, 'pytorch_model.bin'), map_location='cpu', weights_only=True)
++        model.load_state_dict(state_dict)
++        return model.eval().requires_grad_(False)
++
++    @torch.no_grad()
++    def forward(self, images, score_power=(0.3, 0.7), nms_thr=0.8, topk=100):
++        """
++        images: (B, 3, 448, 448) frames normalized with the ImageNet mean/std (same as the SAM2 transform).
++        Returns one dict per image with normalized xyxy 'boxes', objectness 'scores', decoder 'features' and the
++        Hiera feature pyramid 'fpn' (strides 4/8/16, 256 channels) used for ROI pooling by the filtration head.
++        """
++        feats = self.vis_encoder(images)['backbone_fpn']
++        num_base = min(len(self.input_proj), len(feats))
++        srcs = [proj(feat) for proj, feat in zip(self.input_proj[:num_base], feats[-num_base:])]
++        for level in range(num_base, len(self.input_proj)):
++            srcs.append(self.input_proj[level](srcs[-1]))
++        masks = [torch.ones((s.size(0), *s.shape[2:]), dtype=torch.bool, device=s.device) for s in srcs]
++
++        out = self.ddetr_transformer(sources=srcs, masks=masks, return_dict=True)
++
++        cx, cy, w, h = out.pred_boxes.float().unbind(-1)
++        boxes = torch.stack((cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), dim=-1).clamp(0, 1)
++        scores = out.logits['coco'].float().sigmoid().amax(-1)**score_power[0] * \
++            out.logits['sa1b'].float().sigmoid().amax(-1)**score_power[1]
++
++        proposals = []
++        for i in range(images.size(0)):
++            keep = nms(boxes[i], scores[i], nms_thr)[:topk]
++            proposals.append(
++                dict(
++                    boxes=boxes[i, keep],
++                    scores=scores[i, keep],
++                    features=out.last_hidden_state[i, keep].float(),
++                    fpn=[feat[i, None].float() for feat in feats]))
++
++        return proposals
++
++
++class FiltrationHead(nn.Module):
++    """
++    Language-conditioned proposal filtration and box refinement (SPARROW Sec. 3.3). For each proposal b_i, ROI-aligned
++    multi-scale Hiera features give G_i, e_BOX cross-attends over the ROI tokens to give Z_i, and an MLP over
++    [Z_i^pool; G_i; e_BOX] (G_i also holds the D-DETR query feature of b_i) predicts the language score s_i and the
++    refinement delta. The final logit fuses s_i with the detector confidence: alpha * s_i + beta * logit(p_det).
++    """
++
++    def __init__(self, dim=256, feat_dim=256, num_levels=3, roi_size=7):
++        super().__init__()
++        self.roi_size = roi_size
++        self.num_levels = num_levels
++
++        self.q_proj = nn.Linear(dim, dim)
++        self.k_proj = nn.Linear(feat_dim, dim)
++        self.v_proj = nn.Linear(feat_dim, dim)
++        self.level_embed = nn.Parameter(torch.zeros(num_levels, feat_dim))
++        self.roi_proj = nn.Linear(feat_dim, dim)
++        self.query_proj = nn.Linear(feat_dim, dim)
++
++        self.score_head = nn.Sequential(nn.Linear(dim * 4, dim), nn.ReLU(inplace=True), nn.Linear(dim, 1))
++        self.refine_head = nn.Sequential(nn.Linear(dim * 4, dim), nn.ReLU(inplace=True), nn.Linear(dim, 4))
++
++        self.alpha = nn.Parameter(torch.tensor(1.0))
++        self.beta = nn.Parameter(torch.tensor(1.0))
++
++        self.reset_parameters()
++
++    @torch.no_grad()
++    def reset_parameters(self):
++        for m in self.modules():
++            if isinstance(m, nn.Linear):
++                nn.init.xavier_uniform_(m.weight)
++                nn.init.zeros_(m.bias)
++        nn.init.zeros_(self.level_embed)
++        # start from the unrefined proposals
++        nn.init.zeros_(self.refine_head[-1].weight)
++        nn.init.zeros_(self.refine_head[-1].bias)
++        self.alpha.fill_(1.0)
++        self.beta.fill_(1.0)
++
++    def forward(self, box_emb, proposals):
++        """
++        box_emb: (S, dim) projected e_BOX of the S <seg> targets; proposals: one proposer output dict.
++        Returns fused logits (S, N) and refined normalized xyxy boxes (S, N, 4).
++        """
++        boxes = proposals['boxes'].float()
++        dtype = self.q_proj.weight.dtype
++
++        # ROI tokens from the first `num_levels` pyramid levels (in proposer input pixels)
++        tokens = []
++        for level, feat in enumerate(proposals['fpn'][:self.num_levels]):
++            rois = roi_align(feat, [boxes * feat.size(-1)], self.roi_size, spatial_scale=1.0, aligned=True)
++            tokens.append(rois.flatten(2).transpose(1, 2) + self.level_embed[level].float())
++        tokens = torch.cat(tokens, dim=1).to(dtype)  # (N, T, C)
++
++        g_roi = self.roi_proj(tokens.mean(dim=1))  # (N, dim)
++        g_query = self.query_proj(proposals['features'].to(dtype))  # (N, dim)
++
++        q = self.q_proj(box_emb.to(dtype))  # (S, dim)
++        k, v = self.k_proj(tokens), self.v_proj(tokens)  # (N, T, dim)
++        attn = torch.einsum('sd,ntd->snt', q, k) / q.size(-1)**0.5
++        z = torch.einsum('snt,ntd->snd', attn.softmax(dim=-1), v)  # (S, N, dim)
++
++        S, N = z.shape[:2]
++        fused = torch.cat((z, g_roi.expand(S, N, -1), g_query.expand(S, N, -1), q[:, None].expand(S, N, -1)), dim=-1)
++
++        det_logit = torch.logit(proposals['scores'].float().clamp(1e-4, 1 - 1e-4))
++        logits = self.alpha.float() * self.score_head(fused).squeeze(-1).float() + self.beta.float() * det_logit
++
++        return logits, apply_box_deltas(boxes, self.refine_head(fused).float())
++
++
++def apply_box_deltas(boxes, deltas):
++    """Refine normalized xyxy boxes (N, 4) with (S, N, 4) center/size deltas; zero deltas keep the boxes unchanged."""
++    w, h = boxes[:, 2] - boxes[:, 0], boxes[:, 3] - boxes[:, 1]
++    cx, cy = boxes[:, 0] + w / 2, boxes[:, 1] + h / 2
++    dx, dy, dw, dh = deltas.unbind(-1)
++    cx, cy = cx + dx * w, cy + dy * h
++    w, h = w * dw.clamp(-2, 2).exp(), h * dh.clamp(-2, 2).exp()
++    return torch.stack((cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), dim=-1).clamp(0, 1)
++
++
++def filtration_loss(logits, refined, proposals, gt_boxes, pos_thr=0.5, neg_thr=0.2, cls_weight=1.0, box_weight=2.0):
++    """
++    Proposal-level loss of SPARROW Stage 2. Proposals with IoU > pos_thr to any ground-truth instance of a target are
++    positives, those below neg_thr negatives and the rest ignored. Refined boxes of positives regress to their best
++    matching instance with L1 + GIoU. gt_boxes: one (M, 4) normalized xyxy tensor per target (M may be 0).
++    """
++    loss_cls, loss_box, num_box = logits.new_zeros(()), logits.new_zeros(()), 0
++    for s, gt in enumerate(gt_boxes):
++        gt = gt.to(logits.device).float()
++        if gt.numel() == 0:
++            # target absent on the prompt frame: every proposal is a negative
++            loss_cls = loss_cls + F.binary_cross_entropy_with_logits(logits[s], torch.zeros_like(logits[s]))
++            continue
++        iou, match = box_iou(proposals['boxes'].float(), gt).max(dim=1)
++        pos, valid = iou > pos_thr, (iou > pos_thr) | (iou < neg_thr)
++        if valid.any():
++            loss_cls = loss_cls + F.binary_cross_entropy_with_logits(logits[s][valid], pos[valid].float())
++        if pos.any():
++            pred, target = refined[s][pos], gt[match[pos]]
++            loss_box = loss_box + F.l1_loss(pred, target, reduction='sum') + (1 - generalized_box_iou(pred, target).diag()).sum()
++            num_box += int(pos.sum())
++    num_targets = max(len(gt_boxes), 1)
++    return cls_weight * loss_cls / num_targets + box_weight * loss_box / max(num_box, 1)
++
++
++@torch.no_grad()
++def select_boxes(logits, refined, score_thr=0.5, max_num=4, nms_thr=0.5, fallback='seg'):
++    """
++    Pick the box prompts of each target: refined boxes whose score passes `score_thr` (several for multi-instance
++    queries). If none passes, either prompt with [SEG] only (fallback='seg') or keep the best box (fallback='top1').
++    Returns one (K, 4) normalized xyxy tensor per target, or None for [SEG]-only prompting.
++    """
++    selected = []
++    for s in range(logits.size(0)):
++        prob = logits[s].sigmoid()
++        keep = (prob > score_thr).nonzero()[:, 0]
++        if keep.numel() == 0:
++            selected.append(refined[s, prob.argmax(), None] if fallback == 'top1' else None)
++            continue
++        keep = keep[nms(refined[s, keep], prob[keep], nms_thr)][:max_num]
++        selected.append(refined[s, keep])
++    return selected
++
++
++def select_tsf(feats, boxes, k=4, num_iters=8):
++    """
++    Pick k representative crops of one tracked target by k-means in a joint visual-spatial space (normalized crop
++    feature + box geometry) and return the medoids, so that every TSF token is a real crop feature (SPARROW Sec. 3.2).
++    feats: (N, D) crop features, boxes: (N, 4) normalized xyxy crop boxes. Returns (min(k, N), D) features.
++    """
++    if feats.size(0) <= k:
++        return feats
++    geo = torch.cat(((boxes[:, :2] + boxes[:, 2:]) / 2, boxes[:, 2:] - boxes[:, :2]), dim=1).to(feats.device)
++    x = torch.cat((F.normalize(feats.float(), dim=-1), geo.float()), dim=1)
++    # deterministic init spread over time, then a few Lloyd iterations
++    centers = x[torch.linspace(0, x.size(0) - 1, k, device=x.device).round().long()]
++    for _ in range(num_iters):
++        assign = torch.cdist(x, centers).argmin(dim=1)
++        centers = torch.stack([x[assign == c].mean(0) if (assign == c).any() else centers[c] for c in range(k)])
++    medoids = torch.cdist(centers, x).argmin(dim=1)
++    return feats[medoids]
++
++
++def resize_for_proposer(frames):
++    """Resize SAM2-normalized frames (T, 3, H, W) to the proposer input size; the normalizations are identical."""
++    return F.interpolate(frames.float(), size=(PROPOSER_SIZE, PROPOSER_SIZE), mode='bilinear', antialias=True)
++
++
++def mask_to_box(mask):
++    """Tight xyxy box (exclusive max, in pixels) of a 2D mask, or None if the mask is empty."""
++    ys, xs = torch.nonzero(mask > 0, as_tuple=True)
++    if ys.numel() == 0:
++        return None
++    return torch.stack((xs.min(), ys.min(), xs.max() + 1, ys.max() + 1)).float()
+diff --git a/unipixel/train/custom_trainer.py b/unipixel/train/custom_trainer.py
+index b96a65f..6198d93 100755
+--- a/unipixel/train/custom_trainer.py
++++ b/unipixel/train/custom_trainer.py
+@@ -222,7 +222,7 @@ class CustomTrainer(Trainer):
+ 
+     def get_batch_samples(self, epoch_iterator, num_batches, device):
+         batch_samples, num_items_in_batch = super().get_batch_samples(epoch_iterator, num_batches, device)
+-        self.debug_logger.debug(f'[data] {[s.get('meta', 'unknown') for s in batch_samples]}')
++        self.debug_logger.debug(f"[data] {[s.get('meta', 'unknown') for s in batch_samples]}")  # py3.11-safe quotes
+         return batch_samples, num_items_in_batch
+ 
+     def training_step(self, model, inputs, num_items_in_batch=None):
+@@ -235,7 +235,9 @@ class CustomTrainer(Trainer):
+             raise e
+ 
+     def gather_and_save_model(self):
+-        deepspeed_zero3 = self.accelerator.deepspeed_config['zero_optimization']['stage'] == 3
++        # also works without DeepSpeed (single-GPU runs)
++        ds_config = getattr(self.accelerator, 'deepspeed_config', None) or {}
++        deepspeed_zero3 = ds_config.get('zero_optimization', {}).get('stage') == 3
+         output_dir = self.args.output_dir
+ 
+         if self.args.should_save:
+diff --git a/unipixel/train/train.py b/unipixel/train/train.py
+index e0f6fd0..98496cc 100755
+--- a/unipixel/train/train.py
++++ b/unipixel/train/train.py
+@@ -1,5 +1,6 @@
+ # Copyright (c) 2025 Ye Liu. Licensed under the BSD-3-Clause License.
+ 
++import shutil
+ from dataclasses import dataclass, field
+ from typing import List, Optional
+ 
+@@ -7,10 +8,10 @@ import nncore
+ import torch
+ import torch.nn as nn
+ from peft import LoraConfig, PeftModel, get_peft_model
+-from safetensors.torch import load_file
++from safetensors.torch import load_file, save_file
+ from transformers import HfArgumentParser, TrainingArguments
+ 
+-from unipixel.constants import MEM_TOKEN, REF_TOKEN, SEG_TOKEN
++from unipixel.constants import MEM_TOKEN, REF_TOKEN, SEG_TOKEN, TSF_TOKEN
+ from unipixel.dataset import HybridDataCollator, HybridDataset
+ from unipixel.model import MODELS
+ from unipixel.model.builder import build_model
+@@ -32,6 +33,27 @@ class ModelArguments:
+     sam2_enable_decoder: Optional[bool] = field(default=True)
+     sam2_inference_mode: Optional[bool] = field(default=False)
+     sample_objects: Optional[int] = field(default=-1)
++    # SPARROW dual prompt ([SEG] + box): frozen D-DETR proposer, W_b and the filtration head
++    ddetr_model_path: Optional[str] = field(default=None)
++    # 'filter': train W_b + filtration head on the frozen MLLM (paper Stage 2)
++    # 'mask_aligned': mask loss with jittered ground-truth boxes jointly prompting SAM2 with <seg>
++    sparrow_stage: Optional[str] = field(default=None)
++    sparrow_box: Optional[bool] = field(default=False)  # use box prompts at inference
++    sparrow_box_token: Optional[bool] = field(default=False)  # W_b reads a [BOX] token after each <seg> (Stage 2)
++    proposal_topk: Optional[int] = field(default=100)
++    box_score_thr: Optional[float] = field(default=0.5)
++    box_max_num: Optional[int] = field(default=4)
++    box_fallback: Optional[str] = field(default='seg')  # 'seg': [SEG]-only prompt if no box passes the threshold
++    box_mode: Optional[str] = field(default='joint')
++    box_merge: Optional[str] = field(default='instances')  # 'union': merge several selected boxes into one prompt
++    box_multimask: Optional[bool] = field(default=False)
++    box_prompt_drop: Optional[float] = field(default=0.3)  # 'mask_aligned' stage: chance of a <seg>-only sample
++    box_only_prob: Optional[float] = field(default=0.)  # 'mask_aligned' stage: chance that a boxed sample drops <seg>
++    # SPARROW target-specific tracked features (training only): K crops of the target appended as <tsf> tokens
++    use_tsf: Optional[bool] = field(default=False)
++    tsf_k: Optional[int] = field(default=4)
++    tsf_drop: Optional[float] = field(default=0.5)
++    tsf_crop_size: Optional[int] = field(default=224)
+ 
+ 
+ @dataclass
+@@ -111,6 +133,8 @@ def train():
+     dtype = torch.bfloat16 if training_args.bf16 else torch.float32
+ 
+     config = config_cls.from_pretrained(model_args.model_name_or_path, torch_dtype=dtype)
++    has_sparrow_heads = getattr(config, 'ddetr_model_path', None) is not None
++    has_box_token = getattr(config, 'sparrow_box_token', False)
+     config.update(model_args.__dict__)
+ 
+     if config.model_type in ('pixel_qwen2_vl', 'pixel_qwen2_5_vl'):
+@@ -120,6 +144,16 @@ def train():
+             is_trainable=True,
+             merge_adapter=training_args.merge_adapter,
+             dtype=dtype)
++
++        # only the modules selected below are trained (partial checkpoints are loaded with trainable weights)
++        model.requires_grad_(False)
++
++        # partial checkpoints are reloaded on top of config.base_model_path, so when starting from a full pixel model
++        # (e.g. UniPixel-3B for SPARROW) that model, not the original Qwen base, is the base of the new checkpoint
++        if not any(
++                nncore.is_file(nncore.join(model_args.model_name_or_path, name))
++                for name in ('adapter_model.safetensors', 'pytorch_model.safetensors')):
++            model.config.base_model_path = model_args.model_name_or_path
+     else:
+         # set do_resize to false to avoid duplicated resizing
+         # https://github.com/huggingface/transformers/blob/main/src/transformers/models/qwen2_vl/image_processing_qwen2_vl.py
+@@ -155,6 +189,9 @@ def train():
+ 
+         model.requires_grad_(False)
+ 
++    if model_args.ddetr_model_path and not has_sparrow_heads:
++        model.init_sparrow_parameters()
++
+     if training_args.lora_enable and not isinstance(model, PeftModel):
+         target_modules = get_target_modules(model, training_args.lora_type, model.config.base_model)
+         print(f'LoRA target modules: {target_modules}')
+@@ -170,13 +207,16 @@ def train():
+ 
+     new_tokens = 0
+     if model.config.sam2_config is not None:
+-        special_tokens = [REF_TOKEN, SEG_TOKEN, MEM_TOKEN]
++        special_tokens = [REF_TOKEN, SEG_TOKEN, MEM_TOKEN] + ([TSF_TOKEN] if model_args.use_tsf else [])
+         new_tokens = processor.tokenizer.add_special_tokens(dict(additional_special_tokens=special_tokens))
+         print(f'Added {new_tokens} new token(s)')
+ 
+         model.config.ref_token_id = processor.tokenizer.convert_tokens_to_ids(REF_TOKEN)
+         model.config.seg_token_id = processor.tokenizer.convert_tokens_to_ids(SEG_TOKEN)
+         model.config.mem_token_id = processor.tokenizer.convert_tokens_to_ids(MEM_TOKEN)
++        if model_args.use_tsf:
++            # <tsf> embeddings are always replaced by crop features, so the token itself needs no training
++            model.config.tsf_token_id = processor.tokenizer.convert_tokens_to_ids(TSF_TOKEN)
+ 
+         if new_tokens > 0 and len(processor.tokenizer) > model.config.vocab_size:
+             print(f'Expanding vocab size: {model.config.vocab_size} -> {len(processor.tokenizer)}')
+@@ -186,6 +226,11 @@ def train():
+             i_emb[-new_tokens:] = i_emb[:-new_tokens].mean(0, keepdim=True)
+             o_emb[-new_tokens:] = o_emb[:-new_tokens].mean(0, keepdim=True)
+ 
++    if model_args.sparrow_box_token and not has_box_token:  # SPARROW: a new [BOX] token starts as a copy of <seg>
++        base = model.get_base_model() if isinstance(model, PeftModel) else model
++        with torch.no_grad():
++            base.box_token.copy_(base.get_input_embeddings().weight[base.config.seg_token_id])
++
+     tuning_modules = [] if training_args.tuning_modules is None else training_args.tuning_modules.split(',')
+ 
+     for n, p in model.named_parameters():
+@@ -210,6 +255,15 @@ def train():
+         if 'sam2' in tuning_modules and 'sam2' in n:
+             p.requires_grad = True
+ 
++        if 'sam2_dec' in tuning_modules and any(k in n for k in ('sam2.sam_mask_decoder', 'sam2.sam_prompt_encoder')):
++            p.requires_grad = True
++
++        if 'box' in tuning_modules and any(k in n for k in ('box_head', 'filter_head', 'box_token')):
++            p.requires_grad = True
++        # continue training a loaded LoRA (warm start from a partial checkpoint), which requires_grad_(False) froze
++        if training_args.lora_enable and 'lora_' in n:
++            p.requires_grad = True
++
+     if training_args.local_rank in (0, -1):
+         for n, p in model.named_parameters():
+             assert p.isfinite().all(), f"Parameter '{n}' ({p.dtype}) has infinite value(s)"
+@@ -241,6 +295,25 @@ def train():
+         trainer.save_state()
+         trainer.gather_and_save_model()
+ 
++        if training_args.should_save and not training_args.save_full_model:
++            carry_over_partial(model_args.model_name_or_path, training_args.output_dir)
++
++
++def carry_over_partial(src, dst):
++    # SPARROW stages build on each other (Stage 2 on Stage 1): copy the adapter and partial weights of a partial
++    # starting checkpoint into the new one, so that every stage is loaded on top of the same full base model
++    if nncore.is_file(nncore.join(src, 'adapter_model.safetensors')) and \
++            not nncore.is_file(nncore.join(dst, 'adapter_model.safetensors')):
++        for name in ('adapter_model.safetensors', 'adapter_config.json'):
++            shutil.copy(nncore.join(src, name), nncore.join(dst, name))
++
++    src_partial, dst_partial = nncore.join(src, 'pytorch_model.safetensors'), nncore.join(dst, 'pytorch_model.safetensors')
++    if nncore.is_file(src_partial):
++        state_dict = load_file(src_partial)
++        if nncore.is_file(dst_partial):
++            state_dict.update(load_file(dst_partial))
++        save_file(state_dict, dst_partial)
++
+ 
+ if __name__ == '__main__':
+     train()

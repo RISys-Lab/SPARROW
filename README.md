@@ -24,6 +24,7 @@ Khalifa University, <sup>*</sup>Equal contribution
 - [News](#-news)
 - [Introduction](#-introduction)
 - [Model Lineup](#-model-lineup)
+- [More Backbones: UniPixel, GLUS, VideoGLaMM](#-more-backbones)
 - [Getting Started](#-getting-started)
 - [Quick Run](#-quick-run)
 - [Training](#training)
@@ -31,6 +32,7 @@ Khalifa University, <sup>*</sup>Equal contribution
 - [Citation](#-citation)
 
 ## 📰 News
+- 2026-12-09: SPARROW on UniPixel-3B and GLUS, and a one-checkpoint VideoGLaMM version, with code and checkpoints (see [More Backbones](#-more-backbones)).
 - 2026-03-13: SPARROW project page is now available!
 - 2026-02-21: Our paper has been accepted to CVPR 2026!
 
@@ -48,6 +50,7 @@ We are releasing SPARROW code, models, and datasets. Track our progress here:
 
 #### 2) Models
 - [x] Release pretrained SPARROW.
+- [x] Release SPARROW on UniPixel-3B and GLUS.
 - [ ] Release per-dataset finetuned SPARROW.
 
 #### 3) Data & Training
@@ -85,7 +88,43 @@ To play with SPARROW, please download the model weights from Hugging Face. We ad
 | **Finetuned Models** | SPARROW | [🤗 Link](https://huggingface.co/RISys-Lab/sparrow-finetune) |
 | **Refer-DAVIS17** | SPARROW | [🤗 Link](https://huggingface.co/RISys-Lab/sparrow-finetune-davis17) |
 
-*(More checkpoints to be added soon)*
+SPARROW checkpoints for UniPixel-3B, GLUS and a one-checkpoint VideoGLaMM version are listed under [More Backbones](#-more-backbones).
+
+---
+
+## 🧩 More Backbones
+
+SPARROW is also released on UniPixel-3B and GLUS, together with a separate re-implementation on VideoGLaMM. Each of
+these uses **one checkpoint for every benchmark**. Their code is a small patch on top of the original repository,
+applied by a setup script. Each guide covers setup, evaluation and training.
+
+| Model | Base model | Checkpoint | Guide |
+| :--- | :--- | :--- | :--- |
+| **SPARROW-UniPixel-3B** | UniPixel-3B | [🤗 sparrow-unipixel-3b](https://huggingface.co/RISys-Lab/sparrow-unipixel-3b) | [backbones/unipixel](backbones/unipixel) |
+| SPARROW-UniPixel-3B, no `[BOX]` token | UniPixel-3B | [🤗 sparrow-unipixel-3b-no-box-token](https://huggingface.co/RISys-Lab/sparrow-unipixel-3b-no-box-token) | [backbones/unipixel](backbones/unipixel) |
+| **SPARROW-GLUS** | GLUS-A | [🤗 sparrow-glus](https://huggingface.co/RISys-Lab/sparrow-glus) | [backbones/glus](backbones/glus) |
+| SPARROW-GLUS, no `[BOX]` token | GLUS-A | [🤗 sparrow-glus-no-box-token](https://huggingface.co/RISys-Lab/sparrow-glus-no-box-token) | [backbones/glus](backbones/glus) |
+| **SPARROW-VideoGLaMM, one checkpoint** | VideoGLaMM | [🤗 sparrow-videoglamm-unified](https://huggingface.co/RISys-Lab/sparrow-videoglamm-unified) | [backbones/videoglamm](backbones/videoglamm) |
+
+The "no `[BOX]` token" models choose the box from the segmentation token instead of a dedicated `[BOX]` token. They
+score the same as the `[BOX]` models.
+
+Results of these checkpoints (the paper's results are under [Evaluation](#-evaluation)):
+
+| Model | MeViS val<sup>u</sup> J&F | Ref-YTVOS J&F | Ref-DAVIS17 J&F | VidSTG mIoU | VideoGCG mIoU |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| SPARROW-UniPixel-3B | 60.19 | 69.82 | 74.89 | 48.95 | 60.3 |
+| SPARROW-UniPixel-3B, no `[BOX]` token | 59.99 | 70.12 | 74.49 | 48.82 | 60.3 |
+| SPARROW-GLUS | 59.57 | 66.71 | 73.71 | 35.53 | 76.30\* |
+| SPARROW-GLUS, no `[BOX]` token | 59.65 | 66.74 | 73.75 | 35.13 | 76.25\* |
+| SPARROW-VideoGLaMM, one checkpoint | 50.12 | 60.61 | 69.09 | 38.90 | 66.70 |
+
+* VidSTG: interrogative queries on every 5th test sample (every 10th for VideoGLaMM), with corrected ground-truth
+  boxes.
+* Ref-YouTube-VOS is scored locally, not on the official server. MeViS val was not run.
+* \*GLUS cannot write captions, so its VideoGCG score uses a different protocol and is not comparable with the others.
+* The inference settings were chosen on Ref-DAVIS17 and MeViS val<sup>u</sup> (and Ref-YouTube-VOS for VideoGLaMM),
+  which are also reported here. Each guide has the details.
 
 ---
 
@@ -252,6 +291,8 @@ Ref-DAVIS17 ([Download Here](https://huggingface.co/RISys-Lab/sparrow-finetune-d
 python eval/eval_referdavis_infer.py
 python eval/eval_referdavis_metrics.py
 ```
+
+For the models under [More Backbones](#-more-backbones), see each model's guide.
 
 ---
 
