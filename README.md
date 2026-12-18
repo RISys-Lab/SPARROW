@@ -41,58 +41,37 @@
 ## 📰 News
 
 - **2026-12-09:** SPARROW on UniPixel-3B and GLUS, and a one-checkpoint VideoGLaMM version, with code and checkpoints (see [More Backbones](#more-backbones)).
-- **2026-03-13:** SPARROW project page is now available!
-- **2026-02-21:** Our paper has been accepted to CVPR 2026!
-
-### Release Plan & Checklist
-
-We are releasing SPARROW code, models, and datasets. Track our progress here:
-
-<details>
-  <summary><b>View checklist</b></summary>
-
-#### 1) Code & Inference
-- [x] Release SPARROW code.
-- [x] Add inference examples.
-- [ ] Add MeViS and Ref-YTVOS inference examples.
-
-#### 2) Models
-- [x] Release pretrained SPARROW.
-- [x] Release SPARROW on UniPixel-3B and GLUS.
-- [ ] Release per-dataset finetuned SPARROW.
-
-#### 3) Data & Training
-- [x] Add dataset preparation guide.
-- [x] Add training instructions.
-
-</details>
+- **2026-03-30:** The SPARROW [models](#-models) and [training data](#-data) are on Hugging Face.
+- **2026-03-13:** The [project page](https://risys-lab.github.io/SPARROW/) is online, and the paper is on [arXiv](https://arxiv.org/abs/2603.12382).
+- **2026-02-21:** SPARROW is accepted to CVPR 2026.
 
 ## 🔍 Overview
 
-**SPARROW** introduces a novel approach to learning spatial precision and temporal referential consistency in pixel-grounded video Multi-modal Large Language Models (MLLMs). 
+SPARROW helps video multimodal LLMs segment the right object and keep following it. It adds **Target-Specific Tracked Features**, which reduce drift over time, and **Dual-Prompt Initialization**, which gives a more precise first mask.
 
 <p align="center">
-  <img src='assets/Fig1.png' width="80%">
+  <img src="assets/Fig1.png" alt="SPARROW compared with a baseline: less drift over time and cleaner first masks" width="80%">
 </p>
 
-**Comparison of temporal consistency and initialization quality in video object segmentation:**
+### Start Here
 
-* (a) The baseline method suffers from temporal drift, leading to inconsistent segmentation of the same object across frames.  
-* (b) Noisy or unstable initialization propagates segmentation errors through subsequent frames.  
-* (c) Our proposed **Target-Specific Tracked Feature** mitigates drift by maintaining consistent object grounding over time.  
-* (d) The **Dual-Prompt Initialization** strategy improves segmentation precision and stability during early frames.
+| I want to… | Go to |
+| --- | --- |
+| Segment an object in my image or video | [Quick inference](#quick-inference) |
+| Install SPARROW and download the checkpoints | [Setup guide](docs/setup.md) |
+| Download the models or data | [Models](#-models) · [Data](#-data) |
+| Use SPARROW on UniPixel or GLUS | [More Backbones](#more-backbones) |
+| Train SPARROW | [Training](#-training) |
 
 ## 🧠 Models
 
-To play with SPARROW, please download the model weights from Hugging Face. We additionally provide pretrained checkpoints from intermediate training stages so you can start from any point to customize training.
+| Model | Purpose |
+| --- | --- |
+| [sparrow-finetune](https://huggingface.co/RISys-Lab/sparrow-finetune) | Main SPARROW model, used by the demo below |
+| [sparrow-finetune-davis17](https://huggingface.co/RISys-Lab/sparrow-finetune-davis17) | Fine-tuned for Ref-DAVIS17 |
+| [sparrow-det-pretrain](https://huggingface.co/RISys-Lab/sparrow-det-pretrain) | Box proposer that every SPARROW model uses |
 
-| Training stage | Required checkpoints | Link |
-| :--- | :--- | :--- |
-| **Detection pretraining** | SAM2-L | [🤗 Link](https://huggingface.co/RISys-Lab/sparrow-det-pretrain) |
-| **Finetuned Models** | SPARROW | [🤗 Link](https://huggingface.co/RISys-Lab/sparrow-finetune) |
-| **Refer-DAVIS17** | SPARROW | [🤗 Link](https://huggingface.co/RISys-Lab/sparrow-finetune-davis17) |
-
-SPARROW checkpoints for UniPixel-3B, GLUS and a one-checkpoint VideoGLaMM version are listed under [More Backbones](#more-backbones).
+<a id="-more-backbones"></a>
 
 ### More Backbones
 
@@ -108,188 +87,56 @@ applied by a setup script. Each guide covers setup, evaluation and training.
 | SPARROW-GLUS, no `[BOX]` token | GLUS-A | [🤗 sparrow-glus-no-box-token](https://huggingface.co/RISys-Lab/sparrow-glus-no-box-token) | [backbones/glus](backbones/glus) |
 | **SPARROW-VideoGLaMM, one checkpoint** | VideoGLaMM | [🤗 sparrow-videoglamm-unified](https://huggingface.co/RISys-Lab/sparrow-videoglamm-unified) | [backbones/videoglamm](backbones/videoglamm) |
 
-The "no `[BOX]` token" models choose the box from the segmentation token instead of a dedicated `[BOX]` token. They
-score the same as the `[BOX]` models.
-
-Results of these checkpoints (the paper's results are under [Results](#-results)):
-
-| Model | MeViS val<sup>u</sup> J&F | Ref-YTVOS J&F | Ref-DAVIS17 J&F | VidSTG mIoU | VideoGCG mIoU |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| SPARROW-UniPixel-3B | 60.19 | 69.82 | 74.89 | 48.95 | 60.3 |
-| SPARROW-UniPixel-3B, no `[BOX]` token | 59.99 | 70.12 | 74.49 | 48.82 | 60.3 |
-| SPARROW-GLUS | 59.57 | 66.71 | 73.71 | 35.53 | 76.30\* |
-| SPARROW-GLUS, no `[BOX]` token | 59.65 | 66.74 | 73.75 | 35.13 | 76.25\* |
-| SPARROW-VideoGLaMM, one checkpoint | 50.12 | 60.61 | 69.09 | 38.90 | 66.70 |
-
-* VidSTG: interrogative queries on every 5th test sample (every 10th for VideoGLaMM), with corrected ground-truth
-  boxes.
-* Ref-YouTube-VOS is scored locally, not on the official server. MeViS val was not run.
-* \*GLUS cannot write captions, so its VideoGCG score uses a different protocol and is not comparable with the others.
-* The inference settings were chosen on Ref-DAVIS17 and MeViS val<sup>u</sup> (and Ref-YouTube-VOS for VideoGLaMM),
-  which are also reported here. Each guide has the details.
+The "no `[BOX]` token" models choose the box from the segmentation token and score about the same. Each guide lists the full results.
 
 ## 📂 Data
 
-The training and evaluation data is on Hugging Face: [RISys-Lab/sparrow-dataset](https://huggingface.co/datasets/RISys-Lab/sparrow-dataset). See the [dataset guide](Dataset.md) for preparation steps.
+The training data is on Hugging Face: [sparrow-dataset](https://huggingface.co/datasets/RISys-Lab/sparrow-dataset). See the [dataset guide](Dataset.md) to prepare it.
 
 ## 🚀 Getting Started
 
-### Installation
-
-Clone the repository:
 ```bash
 git clone https://github.com/RISys-Lab/SPARROW.git
 cd SPARROW
-```
-
-We provide two dependency files: `environment.yml` (recommended) and `requirements.txt` (fallback).
-
-#### Option A: Conda (Recommended)
-
-```bash
 conda env create -f environment.yml
 conda activate sparrow
 ```
 
-#### Option B: Pip (Manual)
+Then follow the [setup guide](docs/setup.md) to build MMCV and download the checkpoints.
 
-```bash
-conda create -n sparrow python=3.11.11 -y
-conda activate sparrow
-pip install torch==2.6.0 torchvision==0.21.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cu124
-pip install --upgrade pip
-```
+### Quick Inference
 
-### Additional Dependencies
-
-**1. MMCV**
-You need to [build MMCV from source](https://mmcv.readthedocs.io/en/latest/get_started/build.html).
-
-> **Note:** Ensure you change the MMCV version to `2.1.0`.
-
-**2. Flash Attention (for training)**
-
-```bash
-pip install ninja
-pip install flash-attn --no-build-isolation
-```
-
-### Checkpoints
-
-Download the required checkpoints before running the project. Store the checkpoints in the following locations:
-- Put most project checkpoints under `checkpoints/`
-- Put the Hugging Face checkpoints below under `checkpoints_hf/`
-- Store **InternVideo2** in the base repository under `OpenGVLab/InternVideo2-Stage2_1B-224p-f4/`
-
-Expected directory structure:
-```bash
-SPARROW/
-├── checkpoints/
-│   ├── sam2_hiera_large.pt
-│   ├── VideoGLaMM/
-│   └── sparrow-finetune/
-├── checkpoints_hf/
-│   ├── ddetr_sam2/
-│   └── MBZUAI/
-│       └── VideoGPT-plus_Phi3-mini-4k/
-│           ├── mvbench/
-│           └── vcgbench/
-├── OpenGVLab/
-│   └── InternVideo2-Stage2_1B-224p-f4/
-└── ...
-```
-Download the checkpoints from the following sources:
-
-* SAM2 checkpoints: [Download Here](https://dl.fbaipublicfiles.com/segment_anything_2/072824/sam2_hiera_large.pt). Place the file at:
-`checkpoints/sam2_hiera_large.pt`
-
-* InternVideo2 checkpoint: [Download Here](https://huggingface.co/OpenGVLab/InternVideo2-Stage2_1B-224p-f4). Place the folder at: `OpenGVLab/InternVideo2-Stage2_1B-224p-f4/`
-
-* VideoGLaMM checkpoint: [Download Here](https://mbzuaiac-my.sharepoint.com/:f:/g/personal/shehan_munasinghe_mbzuai_ac_ae/Etucj3LuqdRDocrle_8eJbcB8C11u-020AX7fwIYWJh-dg?e=uPanYM). Place the contents under: `checkpoints/VideoGPTPlus-Phi3-SAM2-8frame-tunevlproj-epoch29/`
-
-* SPARROW checkpoint: [Download Here](https://huggingface.co/RISys-Lab/sparrow-finetune). Place the folder at: `checkpoints/sparrow-finetune/`
-
-* SPARROW detection pretrain checkpoint: [Download Here](https://huggingface.co/RISys-Lab/sparrow-det-pretrain). Choose any checkpoint from this repository, rename it to ddetr_sam2, and place it under: `checkpoints_hf/ddetr_sam2/`
-
-* VideoGPT-plus Phi3-mini-4k checkpoint: [Download Here](https://huggingface.co/MBZUAI/VideoGPT-plus_Phi3-mini-4k). Place the folder at: `checkpoints_hf/MBZUAI/VideoGPT-plus_Phi3-mini-4k/`
-
-### Quick Run
-
-After setting up the environment and downloading the checkpoints, you can run inference on **either an image or a video**.
-
-```bash
-python chat.py \
-  --llava_version_or_path checkpoints/sparrow-finetune \
-  --input_path /path/to/input.mp4 \
-  --prompt_text "Please segment the ....." \
-  --vis_save_path vis_output/chat_output \
-  --proposal_debug_modes both
-```
-
-Arguments:
-
-* --llava_version_or_path
-Path to the SPARROW checkpoint.
-
-* --input_path
-Path to the input image or video.
-
-* --prompt_text
-Text prompt describing what object or region to segment.
-
-* --vis_save_path
-Directory where visualization outputs will be saved.
-
-* --proposal_debug_modes
-Debug visualization mode (both, proposal, or none).
-
-Example (Video):
 ```bash
 python chat.py \
   --llava_version_or_path checkpoints/sparrow-finetune \
   --input_path assets/example_video.mp4 \
   --prompt_text "Please segment the horse jumping." \
-  --vis_save_path vis_output/chat_output \
-  --proposal_debug_modes both
+  --vis_save_path vis_output/chat_output
 ```
 
-Example (Image):
-```bash
-python chat.py \
-  --llava_version_or_path checkpoints/sparrow-finetune \
-  --input_path assets/example_image.jpg \
-  --prompt_text "Please segment the person." \
-  --vis_save_path vis_output/chat_output \
-  --proposal_debug_modes both
-```
+`--input_path` takes a video or an image. The [setup guide](docs/setup.md#quick-run) explains the other options.
 
 <a id="training"></a>
 
 ## 🔧 Training
 
-### Stage 1: Detection Pretraining
-
-For detailed instructions on setting up and running the initial detection pretraining phase, please refer to **[`README_STAGE1.md`](./README_STAGE1.md)**.
-
-### Stage 2 and 3: Full Model Training
-
-For detailed instructions on ```Stage 1: Target-Specific Information Injection``` and ```Stage2: Task Adaptation: Filter-Only Fine-Tuning```, please refer to **[`README_TRAIN.md`](./README_TRAIN.md)**.
-
-*(Further training instructions and stages will be released soon)*
+1. Pretrain the box proposer: [detection pretraining guide](README_STAGE1.md).
+2. Train SPARROW: [full training guide](README_TRAIN.md).
 
 ## 🧪 Evaluation
 
-Ref-DAVIS17 ([Download Here](https://huggingface.co/RISys-Lab/sparrow-finetune-davis17)):
+Evaluate [sparrow-finetune-davis17](https://huggingface.co/RISys-Lab/sparrow-finetune-davis17) on Ref-DAVIS17:
+
 ```bash
 python eval/eval_referdavis_infer.py
 python eval/eval_referdavis_metrics.py
 ```
 
-For the models under [More Backbones](#more-backbones), see each model's guide.
+For UniPixel, GLUS and the one-checkpoint version, see the guides under [More Backbones](#more-backbones).
 
 ## 📊 Results
 
-SPARROW achieves state-of-the-art and consistently improves performance across the referring video object segmentation, video visual grounding, and grounded conversation generation benchmarks.
+SPARROW improves all three base models on every benchmark.
 
 <table align="center"> <thead>
   <tr> <th rowspan="2">Method</th> <th colspan="2">MeViS</th> <th colspan="2">RVOS</th> <th rowspan="2">VidSTG<br>mIoU</th> <th rowspan="2">VideoGCG<br>mIoU</th> </tr>
