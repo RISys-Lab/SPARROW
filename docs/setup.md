@@ -54,7 +54,7 @@ Expected directory structure:
 SPARROW/
 ├── checkpoints/
 │   ├── sam2_hiera_large.pt
-│   ├── VideoGLaMM/
+│   ├── VideoGPTPlus-Phi3-SAM2-8frame-tunevlproj-epoch29/
 │   └── sparrow-finetune/
 ├── checkpoints_hf/
 │   ├── ddetr_sam2/
