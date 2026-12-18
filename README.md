@@ -15,6 +15,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-6E7781?style=flat-square" alt="License: Apache 2.0"></a>
 </p>
 
+<p><img src="assets/divider.svg" alt="" width="100%" height="3"></p>
+
 <p>Mohamad Alansari<sup>*</sup>, Naufal Suryanto<sup>*</sup>, Divya Velayudhan, Sajid Javed, Naoufel Werghi, Muzammal Naseer</p>
 
 <p><sub>Khalifa University &nbsp; <sup>*</sup> Equal contribution</sub></p>
@@ -31,6 +33,8 @@
   <a href="#-citation">Citation</a> &nbsp;•&nbsp;
   <a href="#-license">License</a>
 </p>
+
+<p><img src="assets/divider.svg" alt="" width="100%" height="3"></p>
 
 </div>
 
