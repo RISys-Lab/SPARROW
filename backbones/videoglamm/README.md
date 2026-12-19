@@ -13,7 +13,7 @@ the frame-0 track (mean mask IoU of at least 0.1).
 
 | Model | Hugging Face |
 |---|---|
-| **SPARROW-VideoGLaMM, one checkpoint** | [RISys-Lab/sparrow-videoglamm-unified](https://huggingface.co/RISys-Lab/sparrow-videoglamm-unified) |
+| **SPARROW-VideoGLaMM, one checkpoint** | [RISys-Lab/sparrow-unified](https://huggingface.co/RISys-Lab/sparrow-unified) |
 
 It holds only what SPARROW adds to the VideoGLaMM checkpoint (about 100 MB): the LoRA adapter, the `[SEG]` projection,
 the projector, and the box and filtration heads.
@@ -66,7 +66,7 @@ README. Then download the D-DETR proposer and the SPARROW checkpoint:
 huggingface-cli download RISys-Lab/sparrow-det-pretrain --local-dir checkpoints/det \
     --include "checkpoint-360360/config.json" "checkpoint-360360/pytorch_model.bin"
 mv checkpoints/det/checkpoint-360360 checkpoints/ddetr_sam2
-huggingface-cli download RISys-Lab/sparrow-videoglamm-unified --local-dir work_dirs/sparrow-videoglamm-unified
+huggingface-cli download RISys-Lab/sparrow-unified --local-dir work_dirs/sparrow-videoglamm-unified
 ```
 
 **Data.** `video_dataset/` follows VideoGLaMM's layout (MeViS, Ref-YouTube-VOS, Ref-DAVIS17, VidSTG, HC-STVG and
