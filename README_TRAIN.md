@@ -23,7 +23,7 @@ Both stages use:
 
 - [Training Stages](#training-stages)
 - [Dataset Configuration](#dataset-configuration)
-- [Example Dataset Layout](#example-dataset-layout)
+- [Dataset Layout](#dataset-layout)
 - [Quick Start](#quick-start)
 - [Checkpoints and Resume](#checkpoints-and-resume)
 - [Recommended Training Workflow](#recommended-training-workflow)

@@ -85,7 +85,7 @@ applied by a setup script. Each guide covers setup, evaluation and training.
 | SPARROW-UniPixel-3B, no `[BOX]` token | UniPixel-3B | [🤗 sparrow-unipixel-3b-no-box-token](https://huggingface.co/RISys-Lab/sparrow-unipixel-3b-no-box-token) | [backbones/unipixel](backbones/unipixel) |
 | **SPARROW-GLUS** | GLUS-A | [🤗 sparrow-glus](https://huggingface.co/RISys-Lab/sparrow-glus) | [backbones/glus](backbones/glus) |
 | SPARROW-GLUS, no `[BOX]` token | GLUS-A | [🤗 sparrow-glus-no-box-token](https://huggingface.co/RISys-Lab/sparrow-glus-no-box-token) | [backbones/glus](backbones/glus) |
-| **SPARROW-VideoGLaMM, one checkpoint** | VideoGLaMM | [🤗 sparrow-videoglamm-unified](https://huggingface.co/RISys-Lab/sparrow-videoglamm-unified) | [backbones/videoglamm](backbones/videoglamm) |
+| **SPARROW-VideoGLaMM, one checkpoint** | VideoGLaMM | [🤗 sparrow-unified](https://huggingface.co/RISys-Lab/sparrow-unified) | [backbones/videoglamm](backbones/videoglamm) |
 
 The "no `[BOX]` token" models choose the box from the segmentation token and score about the same. Each guide lists the full results.
 
